@@ -5,7 +5,7 @@ import Foundation
 enum AlertWeek {
     static func run() {
         let origin = Date(timeIntervalSince1970:1_800_000_000)
-        let rules = QuotaAlertRules(week:10,short:5,recovery:true)
+        let rules = QuotaAlertRules(week:10,short:5,recovery:.both)
         let week = 7 * 86400
         let short = 5 * 3600
         let expected: [(Int,Int,QuotaAlert.Kind)] = (0..<33).flatMap { i -> [(Int,Int,QuotaAlert.Kind)] in

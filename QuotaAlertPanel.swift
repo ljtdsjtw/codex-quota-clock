@@ -25,17 +25,25 @@ struct QuotaAlertPanel: View {
         })
     }
 
-    private func row(_ label: String, _ key: WritableKeyPath<QuotaAlertRules,Int?>) -> some View {
-        HStack {
-            Text(label)
-            Spacer()
-            Picker(label,selection:setting(key)) {
-                Text("关闭").tag(Int?.none)
-                ForEach(QuotaAlertRules.levels,id:\.self) { percent in
-                    Text(percent == 0 ? "用尽时" : "剩余 \(percent)% 时").tag(Optional(percent))
-                }
-            }.labelsHidden().frame(width:145)
+    private func level(_ label: String, _ key: WritableKeyPath<QuotaAlertRules,Int?>) -> some View {
+        Picker(label,selection:setting(key)) {
+            Text("关闭").tag(Int?.none)
+            ForEach(QuotaAlertRules.levels,id:\.self) { percent in
+                Text(percent == 0 ? "用尽时" : "剩余 \(percent)%").tag(Optional(percent))
+            }
         }
+        .labelsHidden()
+        .accessibilityLabel(label)
+        .frame(width:109)
+    }
+
+    private func option(_ label: String, _ key: WritableKeyPath<QuotaAlertRules,Bool>) -> some View {
+        Toggle(label,isOn:setting(key))
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .controlSize(.regular)
+            .accessibilityLabel(label)
+            .help(label)
     }
 
     var body: some View {
@@ -45,13 +53,29 @@ struct QuotaAlertPanel: View {
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-            Group {
-                row("周额度",\.week)
-                row("5 小时额度",\.short)
-                Divider()
-                Toggle(isOn:setting(\.recovery)) {
-                    Text("额度用尽后恢复时提醒").frame(maxWidth:.infinity,alignment:.leading)
-                }.toggleStyle(.switch).controlSize(.small)
+            Grid(horizontalSpacing:12,verticalSpacing:13) {
+                GridRow {
+                    Color.clear.frame(width:0,height:0).accessibilityHidden(true)
+                    Text("周额度")
+                    Text("5 小时额度")
+                }
+                .font(.subheadline.weight(.medium))
+                GridRow {
+                    Text("余额提醒").gridColumnAlignment(.leading)
+                    level("周额度提醒阈值",\.week)
+                    level("5 小时额度提醒阈值",\.short)
+                }
+                Divider().gridCellUnsizedAxes(.horizontal)
+                GridRow {
+                    Text("用尽后恢复")
+                    option("周额度用尽后恢复时提醒",\.recovery.week)
+                    option("5 小时额度用尽后恢复时提醒",\.recovery.short)
+                }
+                GridRow {
+                    Text("周期重置")
+                    option("周额度重置时提醒",\.renewal.week)
+                    option("5 小时额度重置时提醒",\.renewal.short)
+                }
             }
             .disabled(alerts.pending)
             if alerts.pending {
@@ -67,7 +91,7 @@ struct QuotaAlertPanel: View {
                 }
             }
         }
-        .padding(18).frame(width:336)
+        .padding(18).frame(width:344)
         .onAppear { alerts.refreshAccess() }
     }
 }

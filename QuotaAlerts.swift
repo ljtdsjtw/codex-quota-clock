@@ -10,14 +10,54 @@ struct QuotaAlertRules: Equatable, Codable {
     static let levels = [0, 5, 10, 15, 20, 25, 30, 50]
     var week: Int?
     var short: Int?
-    var recovery = false
-    var enabled: Bool { week != nil || short != nil || recovery }
+    struct Windows: Equatable, Codable {
+        var week = false
+        var short = false
+        static let both = Self(week: true, short: true)
+        func contains(_ minutes: Int) -> Bool {
+            (minutes == 10080 && week) || (minutes == 300 && short)
+        }
+        func adds(to current: Self) -> Bool {
+            (week && !current.week) || (short && !current.short)
+        }
+    }
+
+    var recovery = Windows()
+    var renewal = Windows()
+    var enabled: Bool { week != nil || short != nil || recovery != Windows() || renewal != Windows() }
     var valid: Bool { [week,short].compactMap { $0 }.allSatisfy(Self.levels.contains) }
     func level(for minutes: Int) -> Int? { minutes == 10080 ? week : short }
 }
 
+// Versions 1.27–1.28 stored one recovery flag. Read it without writing
+// defaults or requesting access. Older clients can still read both levels.
+extension QuotaAlertRules {
+    private enum Keys: String, CodingKey { case week, short, recovery, recoveredWindows, renewedWindows }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: Keys.self)
+        week = try values.decodeIfPresent(Int.self, forKey: .week)
+        short = try values.decodeIfPresent(Int.self, forKey: .short)
+        if values.contains(.recoveredWindows) || values.contains(.renewedWindows) {
+            recovery = try values.decode(Windows.self, forKey: .recoveredWindows)
+            renewal = try values.decode(Windows.self, forKey: .renewedWindows)
+        } else {
+            recovery = try values.decode(Bool.self, forKey: .recovery) ? .both : Windows()
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: Keys.self)
+        try values.encodeIfPresent(week, forKey: .week)
+        try values.encodeIfPresent(short, forKey: .short)
+        try values.encode(recovery == .both, forKey: .recovery)
+        try values.encode(recovery, forKey: .recoveredWindows)
+        try values.encode(renewal, forKey: .renewedWindows)
+    }
+}
+
 struct QuotaAlert: Equatable {
-    enum Kind { case low, recovered }
+    enum Kind { case low, recovered, renewed }
     let minutes: Int
     let kind: Kind
     let used: Double
@@ -29,6 +69,7 @@ struct QuotaAlert: Equatable {
         switch kind {
         case .low: return label + (used == 100 ? "已用尽" : "剩余 " + left)
         case .recovered: return label + "已恢复，剩余 " + left
+        case .renewed: return label + "已重置，剩余 " + left
         }
     }
 
@@ -97,13 +138,17 @@ struct QuotaAlertTracker {
             // A moved reset timestamp or small usage correction cannot rearm
             // a warning on its own. A confirmed refill can happen early.
             sample.lowSent = old.lowSent && date < old.reset && !recovered && used != 0
-            if recovered && rules.recovery {
-                events.append(QuotaAlert(minutes:minutes,kind:.recovered,used:used,reset:reset))
-            }
+            // One event per window. A low balance or restored access is
+            // more actionable than a simultaneous period change.
             if let threshold = rules.level(for:minutes), !sample.lowSent,
                old.used < 100 - Double(threshold), used >= 100 - Double(threshold) {
                 sample.lowSent = true
                 events.append(QuotaAlert(minutes:minutes,kind:.low,used:used,reset:reset))
+            } else if recovered && rules.recovery.contains(minutes) {
+                events.append(QuotaAlert(minutes:minutes,kind:.recovered,used:used,reset:reset))
+            } else if rules.renewal.contains(minutes),
+                      QuotaChange.renewed(minutes: minutes, previousReset: old.reset, at: date, nextReset: reset) {
+                events.append(QuotaAlert(minutes:minutes,kind:.renewed,used:used,reset:reset))
             }
         }
         return events
@@ -185,7 +230,8 @@ final class QuotaAlerts: ObservableObject {
         let ticket = revision
         failed = false
         let turningOn = (next.week != nil && next.week != rules.week)
-            || (next.short != nil && next.short != rules.short) || (next.recovery && !rules.recovery)
+            || (next.short != nil && next.short != rules.short)
+            || next.recovery.adds(to: rules.recovery) || next.renewal.adds(to: rules.renewal)
         if !turningOn { save(next); return }
         pending = true
         io.access(true) { [weak self] result in

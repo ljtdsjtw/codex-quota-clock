@@ -150,6 +150,12 @@ struct QuotaChange: Codable, Equatable {
     let after: Reading
     let kind: Kind
 
+    // The change log and notifications use the same boundary. A delayed
+    // reset or a lower reading alone does not establish a new period.
+    static func renewed(minutes: Int, previousReset: Date, at observed: Date, nextReset: Date) -> Bool {
+        observed >= previousReset && nextReset.timeIntervalSince(previousReset) >= Double(minutes) * 60 - 300
+    }
+
     static func record(previous: WidgetData?, current: WidgetData) -> [Self] {
         guard let previous, let owner = current.owner, !owner.isEmpty,
               previous.owner == owner, previous.planType == current.planType,
@@ -169,7 +175,7 @@ struct QuotaChange: Codable, Equatable {
             guard b.date.timeIntervalSince(a.date) <= span else { return nil }
             let shift = b.reset.timeIntervalSince(a.reset)
             let kind: Kind
-            if b.date >= a.reset, shift >= span - 300 {
+            if renewed(minutes: minutes, previousReset: a.reset, at: b.date, nextReset: b.reset) {
                 kind = .renewed
             } else if abs(shift) >= 300 || b.date >= a.reset {
                 kind = .moved

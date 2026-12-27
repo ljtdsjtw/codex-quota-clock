@@ -10,7 +10,7 @@ export HOME="$work" CODEX_HOME="$work" TZ=Asia/Shanghai
 export SWIFT_MODULECACHE_PATH="$work/modules" CLANG_MODULE_CACHE_PATH="$work/modules"
 setopt extendedglob
 sources=(*.swift~App.swift)
-xcrun swiftc -parse-as-library -D OFFLINE_PREVIEW "${sources[@]}" tests/OfflinePreview.swift tests/QuotaTests.swift tests/ArchiveTests.swift tests/ChartTests.swift tests/ChangeTests.swift tests/ArchiveBench.swift tests/CheckpointTests.swift tests/MenuTests.swift tests/BudgetTests.swift tests/MotionTests.swift tests/RefreshTests.swift tests/AlertTests.swift tests/AlertIntegration.swift tests/ServiceTests.swift tests/RangeTests.swift tests/AccountTests.swift tests/ExportTests.swift tests/IndexTests.swift tests/AmountTests.swift tests/RecoveryTests.swift tests/AccountDayTests.swift tests/WakeTests.swift tests/ReserveTests.swift tests/LoginTests.swift -o "$work/preview"
+xcrun swiftc -parse-as-library -D OFFLINE_PREVIEW "${sources[@]}" tests/OfflinePreview.swift tests/QuotaTests.swift tests/ArchiveTests.swift tests/ChartTests.swift tests/ChangeTests.swift tests/ArchiveBench.swift tests/CheckpointTests.swift tests/MenuTests.swift tests/BudgetTests.swift tests/MotionTests.swift tests/RefreshTests.swift tests/AlertTests.swift tests/AlertMatrix.swift tests/AlertIntegration.swift tests/ServiceTests.swift tests/RangeTests.swift tests/AccountTests.swift tests/ExportTests.swift tests/IndexTests.swift tests/AmountTests.swift tests/RecoveryTests.swift tests/AccountDayTests.swift tests/WakeTests.swift tests/ReserveTests.swift tests/LoginTests.swift -o "$work/preview"
 "$work/preview" "$out"
 python3 -B tests/csv_readback.py "$work/preview"
 if [[ "${CLOCK_BENCH:-0}" == 1 ]]; then "$work/preview" --archive-bench; fi

@@ -164,6 +164,7 @@ enum OfflinePreview {
         try resetSamples()
         try menuBudgetSamples()
         try AlertTests.run()
+        try AlertMatrix.run()
         try AlertIntegration.run()
         try RefreshTests.run()
         try ServiceTests.run()

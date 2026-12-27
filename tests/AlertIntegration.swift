@@ -51,7 +51,7 @@ private final class AlertSource {
         }
         let source = AlertSource()
         let sink = AlertSink()
-        sink.saved = .init(week:10,short:5,recovery:true)
+        sink.saved = .init(week:10,short:5,recovery:.both)
         let alerts = sink.controller()
         alerts.refreshAccess()
         let model = Model(source:source.service(),alerts:alerts)
@@ -104,7 +104,8 @@ private final class AlertSource {
                 precondition(!panel.rules.enabled)
                 io.permission = .allowed
             }
-            panel.set(sink.saved)
+            panel.set(.init(week:10, recovery:.init(short:true), renewal:.init(week:true)))
+            precondition(panel.rules == io.saved && io.saved.renewal.week && !io.saved.renewal.short)
             try OfflinePreview.save(QuotaAlertPanel(alerts:panel).background(Color(nsColor:.windowBackgroundColor)),
                                     "alerts-" + name,scheme)
         }

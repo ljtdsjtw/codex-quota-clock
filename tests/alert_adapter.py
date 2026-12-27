@@ -68,7 +68,8 @@ check(true,.allowed,3)
 let when = Date(timeIntervalSince1970:1800000000)
 let first = QuotaAlert(minutes:10080,kind:.low,used:100,reset:when)
 let second = QuotaAlert(minutes:300,kind:.recovered,used:5,reset:when)
-for events in [[first],[first,second],[second]] {
+let third = QuotaAlert(minutes:10080,kind:.renewed,used:3,reset:when)
+for events in [[first],[first,second],[second],[third,second]] {
     var result: Bool?
     output.failed = events == [second]
     let message = QuotaAlert.Message(events)!
@@ -80,10 +81,11 @@ for events in [[first],[first,second],[second]] {
     precondition(request.content.userInfo.isEmpty && request.content.attachments.isEmpty)
     precondition(request.content.title == message.title && request.content.body == message.body)
 }
-precondition(Set(output.requested.map(\.identifier)).count == 3)
+precondition(Set(output.requested.map(\.identifier)).count == 4)
+precondition(output.requested[3].content.title == "周额度已重置，剩余 97%")
 precondition(output.requested[1].content.title == "周额度已用尽")
 precondition(output.requested[1].content.body == "5 小时额度已恢复，剩余 95%")
-print("Native request objects: 7 permission scenarios, 3 requests, 0 system prompts or deliveries")
+print("Native request objects: 7 permission scenarios, 4 requests, 0 system prompts or deliveries")
 """
 with tempfile.TemporaryDirectory() as d:
     work = Path(d)

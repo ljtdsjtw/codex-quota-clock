@@ -23,7 +23,130 @@ final class AlertSink {
 }
 
 enum AlertTests {
+    private struct LegacyRules: Codable, Equatable {
+        let week: Int?
+        let short: Int?
+        let recovery: Bool
+    }
+
+    static func verifyUpdates() throws {
+        let levels: [Int?] = [nil] + QuotaAlertRules.levels.map(Optional.some)
+        var migrated = 0
+        for week in levels {
+            for short in levels {
+                for enabled in [false,true] {
+                    let old = LegacyRules(week: week, short: short, recovery: enabled)
+                    let data = try JSONEncoder().encode(old)
+                    let rules = try JSONDecoder().decode(QuotaAlertRules.self, from: data)
+                    precondition(rules == .init(week: week, short: short, recovery: enabled ? .both : .init()))
+                    let restored = try JSONDecoder().decode(LegacyRules.self, from: JSONEncoder().encode(rules))
+                    precondition(old == restored)
+                    migrated += 1
+                }
+            }
+        }
+        precondition(migrated == 162)
+        let distinct = QuotaAlertRules(recovery:.init(short:true), renewal:.init(week:true))
+        let fallback = try JSONDecoder().decode(LegacyRules.self, from: JSONEncoder().encode(distinct))
+        precondition(!fallback.recovery)
+        for text in [#"{"recovery":"yes"}"#, #"{"recovery":true,"renewedWindows":null}"#,
+                     #"{"recoveredWindows":{"week":true}}"#, "{}"] {
+            precondition((try? JSONDecoder().decode(QuotaAlertRules.self, from: Data(text.utf8))) == nil)
+        }
+        let sink = AlertSink()
+        let controller = sink.controller()
+        sink.permission = .denied
+        controller.set(.init(renewal:.init(week:true)))
+        precondition(!controller.rules.enabled && sink.writes == 0)
+        sink.permission = .allowed
+        controller.set(.init(recovery:.init(short:true)))
+        precondition(sink.requests == [true,true] && sink.writes == 1)
+        controller.set(distinct)
+        precondition(sink.requests == [true,true,true] && sink.writes == 2)
+        controller.set(.init(renewal:.init(week:true)))
+        controller.set(.init())
+        precondition(sink.requests.count == 3 && sink.writes == 4 && !sink.saved.enabled)
+        print("Migration: 162 legacy combinations preserved. Independent permissions and downgrade checked")
+    }
+
+    static func verifyBoundaries() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let rules = QuotaAlertRules(week:5, short:5, recovery:.both, renewal:.both)
+        var count = 0
+        for minutes in [300, 10080] {
+            let span = Double(minutes * 60)
+            func row(_ usage: Double, _ end: Double) -> QuotaWindow {
+                .init(usedPercent:usage, windowDurationMins:minutes, resetsAt:start.timeIntervalSince1970+end)
+            }
+            var tracker = QuotaAlertTracker()
+            func read(_ t: Double, _ rows: [QuotaWindow], owner: String = "A", plan: String = "one",
+                      lag: Double = 0, expecting expected: [QuotaAlert.Kind] = []) {
+                let date = start.addingTimeInterval(t)
+                let events = tracker.observe(owner:owner,plan:plan,windows:rows,at:date,
+                                             now:date.addingTimeInterval(lag),rules:rules)
+                precondition(events.map(\.kind) == expected, "Boundary \(minutes) \(t) \(expected) got \(events)")
+                count += 1
+            }
+            func initial(_ used: Double = 20) {
+                tracker = QuotaAlertTracker()
+                read(-120, [row(used,0)])
+            }
+            initial()
+            read(-1,[row(0,span)]) // schedule moved before the old boundary
+            initial()
+            read(0,[row(0,span-301)]) // previous cycle was pushed back
+            initial()
+            read(0,[row(0,span-300)],expecting:[.renewed])
+            read(10,[row(0,span)])
+            read(20,[row(0,span+1)])
+            initial()
+            read(0,[])
+            read(1,[row(0,span),row(1,span)])
+            read(2,[row(101,span)])
+            read(3,[row(0,span)],lag:301)
+            read(4,[row(37,span)],expecting:[.renewed]) // use already resumed
+            read(4,[row(0,span)])
+            initial()
+            read(0,[row(0,span)],owner:"B")
+            initial()
+            read(0,[row(0,span)],plan:"two")
+            initial()
+            read(span,[row(0,span*2)]) // previous sample older than a full period
+            initial(100)
+            read(0,[row(5,span)],expecting:[.recovered]) // renewal coalesced with recovery
+            initial()
+            read(0,[row(95,span)],expecting:[.low]) // low balance takes priority
+            read(1,[row(96,span)])
+            initial(100)
+            read(-1,[row(5,0)],expecting:[.recovered])
+            read(0,[row(0,span)],expecting:[.renewed])
+        }
+        let sink = AlertSink()
+        sink.saved = .init(recovery:.init(short:true), renewal:.init(week:true))
+        let alerts = sink.controller()
+        alerts.refreshAccess()
+        func sample(_ offset: Int, _ used: Double) {
+            let now = start.addingTimeInterval(Double(offset))
+            let windows = [300,10080].map { duration in
+                QuotaWindow(usedPercent:used,windowDurationMins:duration,
+                    resetsAt:start.timeIntervalSince1970 + (offset < 0 ? 0 : Double(duration * 60)))
+            }
+            alerts.accept(owner:"one",plan:"test",windows:windows,at:now,now:now)
+        }
+        sample(-20, 15)
+        sample(-1, 100)
+        precondition(sink.messages.isEmpty)
+        sample(0, 3)
+        sample(1, 3)
+        precondition(sink.messages.count == 1)
+        precondition(sink.messages[0].title == "周额度已重置，剩余 97%")
+        precondition(sink.messages[0].body == "5 小时额度已恢复，剩余 97%")
+        print("Boundary checks:", count, "observations, simultaneous week reset and 5h recovery merged")
+    }
+
     static func run() throws {
+        try verifyUpdates()
+        verifyBoundaries()
         var n = 0
         func check(_ value: Bool, _ line: Int = #line) {
             precondition(value,"AlertTests.swift line \(line)")
@@ -34,7 +157,7 @@ enum AlertTests {
         func row(_ used: Double, _ minutes: Int = 10080, _ reset: Double = 5000) -> QuotaWindow {
             .init(usedPercent:used,windowDurationMins:minutes,resetsAt:time(reset).timeIntervalSince1970)
         }
-        let settings = QuotaAlertRules(week:10,short:5,recovery:true)
+        let settings = QuotaAlertRules(week:10,short:5,recovery:.both)
         let raw = try JSONEncoder().encode(settings)
         check(try JSONDecoder().decode(QuotaAlertRules.self,from:raw) == settings)
         check(!QuotaAlertRules(week:101).valid && !QuotaAlertRules(short:-1).valid)
@@ -143,7 +266,7 @@ enum AlertTests {
         var tracker = QuotaAlertTracker()
         func replay(_ seconds: Double, _ windows: [QuotaWindow]) -> [QuotaAlert] {
             tracker.observe(owner:"test",plan:nil,windows:windows,at:time(seconds),now:time(seconds),
-                            rules:QuotaAlertRules(week:0,short:0,recovery:true))
+                            rules:QuotaAlertRules(week:0,short:0,recovery:.both))
         }
         check(replay(1,[row(40),row(45,300)]).isEmpty)
         check(replay(2,[row(100),row(100,300)]).count == 2)
