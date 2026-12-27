@@ -4,36 +4,8 @@ import Combine
 enum DesktopCardPlacement {
     static let size = DesktopFeeContent.cardSize
 
-    // All coordinates are global AppKit points, including displays left of or below the primary.
     static func resolve(_ frame: NSRect, visibleFrames: [NSRect]) -> NSRect? {
-        let screens = visibleFrames.filter {
-            !$0.isInfinite && $0.size.width > 0 && $0.size.height > 0 &&
-                $0.minX.isFinite && $0.maxX.isFinite &&
-                $0.minY.isFinite && $0.maxY.isFinite
-        }
-        guard let first = screens.first else { return nil }
-        let origin = frame.origin.x.isFinite && frame.origin.y.isFinite ? frame.origin :
-            NSPoint(x: first.minX + 20, y: first.minY + 22)
-        let card = NSRect(origin: origin, size: size)
-        if screens.contains(where: { $0.contains(card) }) { return card }
-
-        let fitting = screens.filter { $0.width >= size.width && $0.height >= size.height }
-        var best: NSRect?
-        var mostVisible: CGFloat = -1
-        var leastMove = CGFloat.infinity
-        for screen in fitting.isEmpty ? screens : fitting {
-            let overlap = card.intersection(screen)
-            let area = overlap.isNull ? 0 : overlap.width * overlap.height
-            let x = max(screen.minX, min(card.minX, screen.maxX - size.width))
-            let y = min(screen.maxY - size.height, max(card.minY, screen.minY))
-            let distance = hypot(x - card.minX, y - card.minY)
-            if area > mostVisible || (area == mostVisible && distance < leastMove) {
-                best = NSRect(origin: NSPoint(x: x, y: y), size: size)
-                mostVisible = area
-                leastMove = distance
-            }
-        }
-        return best
+        WindowPlacement.resolve(frame, size:size, visibleFrames:visibleFrames)
     }
 
     @MainActor static func repair(_ panel: NSPanel, screens: [NSRect]) {
@@ -131,6 +103,7 @@ struct MenuControls: View {
     @Environment(\.openWindow) private var openWindow
     @Binding var display: MenuDisplay
     @AppStorage("weeklyBudgetReserve") private var reserve = 5
+    @AppStorage("menuResetWhenEmpty") private var resetWhenEmpty = true
     var body: some View {
         let budget = model.menuBudget(display, reserve:reserve)
         let summary = model.menuSummary(using:budget)
@@ -154,6 +127,8 @@ struct MenuControls: View {
             Picker("菜单栏显示", selection: $display) {
                 ForEach(MenuDisplay.allCases, id: \.self) { Text($0.title).tag($0) }
             }.pickerStyle(.inline).labelsHidden()
+            Divider()
+            Toggle("额度用尽时显示倒计时", isOn: $resetWhenEmpty)
         }
         Divider()
         Button("退出额度时钟") { NSApp.terminate(nil) }

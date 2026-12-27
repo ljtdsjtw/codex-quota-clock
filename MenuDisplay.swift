@@ -26,12 +26,21 @@ enum MenuDisplay: String, CaseIterable {
                              : "\(minutes)分"
     }
 
-    func text(week: Pace?, short: Pace?, stale: Bool, budget: WeeklyBudget.Remainder? = nil) -> String {
+    func text(week: Pace?, short: Pace?, stale: Bool, budget: WeeklyBudget.Remainder? = nil,
+              resetWhenEmpty: Bool = true) -> String {
         let last = stale ? "上次 " : ""
+        func lane(_ value: Pace) -> String {
+            if resetWhenEmpty && !stale && value.used == 1 {
+                return "↻ " + Self.countdown(value.remaining)
+            }
+            return pct(value.quotaLeft)
+        }
         guard let week else {
-            if self == .both, let short { return last + "5h " + pct(short.quotaLeft) }
+            if self == .both, let short { return last + "5h " + lane(short) }
             return "额度"
         }
+        // Reserving the last few percent can exhaust the budget before the quota itself.
+        if self != .both && resetWhenEmpty && !stale && week.used == 1 { return lane(week) }
         let balance = pct(week.quotaLeft)
         switch self {
         case .standard: return (stale ? "上次余 " : "余 ") + balance
@@ -49,8 +58,8 @@ enum MenuDisplay: String, CaseIterable {
             let amount = points.formatted(.number.precision(.fractionLength(0...1)))
             return balance + (week.reserve > 0 ? " 多" : " 少") + amount + "pp"
         case .both:
-            guard let short else { return last + "周 " + balance }
-            return last + "周 " + balance + " · 5h " + pct(short.quotaLeft)
+            let weekly = last + "周 " + lane(week)
+            return short.map { weekly + " · 5h " + lane($0) } ?? weekly
         }
     }
 }
@@ -74,17 +83,24 @@ extension Model {
         return WeeklyBudget.Remainder(used:week.usedPercent, reserve:reserve)
     }
 
-    func menuAccessibility(_ display: MenuDisplay, budget: WeeklyBudget.Remainder? = nil) -> String {
+    func menuAccessibility(_ display: MenuDisplay, budget: WeeklyBudget.Remainder? = nil,
+                           resetWhenEmpty: Bool = true) -> String {
         var phrases = [String]()
         if let week = visibleWeek {
-            phrases.append(menuSummary(using:display == .budget && !stale ? budget : nil))
-            if display == .pace && !stale { phrases.append(week.comparison) }
-            if display == .budget, !stale, let budget { phrases.append(budget.menuDetail) }
-            if display == .time { phrases.append(durationText(week.remaining) + "后重置") }
+            if resetWhenEmpty && !stale && week.used == 1 {
+                phrases.append("本周额度已用尽，" + durationText(week.remaining) + "后重置")
+            } else {
+                phrases.append(menuSummary(using:display == .budget && !stale ? budget : nil))
+                if display == .pace && !stale { phrases.append(week.comparison) }
+                if display == .budget, !stale, let budget { phrases.append(budget.menuDetail) }
+                if display == .time { phrases.append(durationText(week.remaining) + "后重置") }
+            }
         }
         if display == .both, let short = shortPace {
-            phrases.append((stale ? "五小时上次剩余 " : "五小时剩余 ") +
-                           pct(short.quotaLeft) + "，" + durationText(short.remaining) + "后重置")
+            let summary = resetWhenEmpty && !stale && short.used == 1
+                ? "五小时额度已用尽"
+                : (stale ? "五小时上次剩余 " : "五小时剩余 ") + pct(short.quotaLeft)
+            phrases.append(summary + "，" + durationText(short.remaining) + "后重置")
         }
         if phrases.isEmpty { return status.title }
         return phrases.joined(separator: "。")
@@ -111,11 +127,14 @@ struct MenuReadout: View {
     @ObservedObject var model: Model
     let display: MenuDisplay
     @AppStorage("weeklyBudgetReserve") private var reserve = 5
+    @AppStorage("menuResetWhenEmpty") private var resetWhenEmpty = true
     var body: some View {
         let budget = model.menuBudget(display, reserve:reserve)
         if display == .standard { Image(systemName: "gauge.with.dots.needle.67percent").accessibilityHidden(true) }
-        Text(display.text(week: model.visibleWeek, short: model.shortPace, stale: model.stale, budget:budget))
-            .monospacedDigit().accessibilityLabel(model.menuAccessibility(display,budget:budget))
+        Text(display.text(week: model.visibleWeek, short: model.shortPace, stale: model.stale,
+                          budget:budget, resetWhenEmpty:resetWhenEmpty))
+            .monospacedDigit()
+            .accessibilityLabel(model.menuAccessibility(display,budget:budget,resetWhenEmpty:resetWhenEmpty))
     }
 }
 
@@ -151,34 +170,104 @@ struct ClockViewport<Content: View>: View {
         .onPreferenceChange(PanelHeightKey.self) { height in
             if height > 0, height != contentHeight { contentHeight = height }
         }
-        .background(VisibleScreenHeight(value: $screenHeight))
+        .background {
+            if heightLimit == nil { ClockWindowProbe(value:$screenHeight) }
+        }
     }
 }
 
-private struct VisibleScreenHeight: NSViewRepresentable {
+enum WindowPlacement {
+    // All coordinates are global AppKit points, including displays left of or below the primary.
+    static func resolve(_ frame: NSRect, size: NSSize, visibleFrames: [NSRect]) -> NSRect? {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        let screens = visibleFrames.filter {
+            !$0.isInfinite && $0.size.width > 0 && $0.size.height > 0 &&
+                $0.minX.isFinite && $0.maxX.isFinite &&
+                $0.minY.isFinite && $0.maxY.isFinite
+        }
+        guard let first = screens.first else { return nil }
+        let origin = frame.origin.x.isFinite && frame.origin.y.isFinite ? frame.origin :
+            NSPoint(x: first.minX + 20, y: first.minY + 22)
+        let rect = NSRect(origin: origin, size: size)
+        if screens.contains(where: { $0.contains(rect) }) { return rect }
+
+        let fitting = screens.filter { $0.width >= size.width && $0.height >= size.height }
+        var best: NSRect?
+        var mostVisible: CGFloat = -1
+        var leastMove = CGFloat.infinity
+        for screen in fitting.isEmpty ? screens : fitting {
+            let overlap = rect.intersection(screen)
+            let area = overlap.isNull ? 0 : overlap.width * overlap.height
+            let x = max(screen.minX, min(rect.minX, screen.maxX - size.width))
+            let y = min(screen.maxY - size.height, max(rect.minY, screen.minY))
+            let distance = hypot(x - rect.minX, y - rect.minY)
+            if area > mostVisible || (area == mostVisible && distance < leastMove) {
+                best = NSRect(origin: NSPoint(x: x, y: y), size: size)
+                mostVisible = area
+                leastMove = distance
+            }
+        }
+        return best
+    }
+}
+
+// AppKit keeps the title bar reachable but the bottom can slip under the
+// screen when SwiftUI restores an older frame or the content grows.
+struct ClockWindowProbe: NSViewRepresentable {
     @Binding var value: CGFloat
 
     final class Probe: NSView {
         var publish: ((CGFloat) -> Void)?
+        private var repair: DispatchWorkItem?
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            repair?.cancel()
             let center = NotificationCenter.default
-            center.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
-            center.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            center.removeObserver(self)
             guard let window else { return }
-            center.addObserver(self, selector: #selector(update), name: NSWindow.didChangeScreenNotification, object: window)
-            center.addObserver(self, selector: #selector(update), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            for name in [NSWindow.didChangeScreenNotification, NSWindow.didResizeNotification,
+                         NSWindow.didEndLiveResizeNotification, NSWindow.didEndSheetNotification,
+                         NSWindow.didBecomeKeyNotification] {
+                center.addObserver(self, selector:#selector(update), name:name, object:window)
+            }
+            center.addObserver(self, selector:#selector(update),
+                               name:NSApplication.didChangeScreenParametersNotification, object:nil)
             update(nil)
         }
 
         @objc private func update(_ notification: Notification?) {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let screen = self.window?.screen else { return }
-                self.publish?(screen.visibleFrame.height)
+            guard let window else { return }
+            if notification?.name != NSWindow.didResizeNotification {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, self.window === window, let screen = window.screen else { return }
+                    self.publish?(screen.visibleFrame.height)
+                }
             }
+            scheduleRepair()
+        }
+
+        private func scheduleRepair() {
+            repair?.cancel()
+            let job = DispatchWorkItem { [weak self] in
+                guard let self, let window = self.window, !window.inLiveResize,
+                      window.attachedSheet == nil, !window.styleMask.contains(.fullScreen) else { return }
+                if NSEvent.pressedMouseButtons & 1 != 0 {
+                    self.scheduleRepair()
+                    return
+                }
+                let frame = window.frame
+                guard let result = WindowPlacement.resolve(frame, size:frame.size,
+                    visibleFrames:NSScreen.screens.map(\.visibleFrame)), result.origin != frame.origin else { return }
+                window.setFrameOrigin(result.origin)
+            }
+            repair = job
+            DispatchQueue.main.asyncAfter(deadline:.now() + 0.18, execute:job)
         }
     }
 
     func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ view: Probe, context: Context) { view.publish = { value = $0 } }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.publish = { height in if value != height { value = height } }
+    }
 }

@@ -4,7 +4,19 @@ import Darwin
 // Use the last atomic observation by default. Only --live starts a new CLI
 // connection. Never fall back to cached data after a failed live query.
 enum QuotaReport {
+    enum Selection: String {
+        case week, fiveHours = "5h", both
+        var durations: [Int] {
+            switch self {
+            case .week: return [10080]
+            case .fiveHours: return [300]
+            case .both: return [10080, 300]
+            }
+        }
+    }
+
     struct Options {
+        var selection = Selection.week
         var stop: Int?
         var maxAge = 120
         var stdin = false
@@ -19,6 +31,11 @@ enum QuotaReport {
                 guard seen.insert(flag).inserted else { return nil }
                 if flag == "--stdin" { stdin = true; continue }
                 if flag == "--live" { live = true; continue }
+                if flag == "--window" {
+                    guard let raw = args.popFirst(), let value = Selection(rawValue:raw) else { return nil }
+                    selection = value
+                    continue
+                }
                 guard let raw = args.popFirst(), (1...3).contains(raw.utf8.count),
                       raw.utf8.allSatisfy({ (48...57).contains($0) }), let n = Int(raw) else { return nil }
                 switch flag {
@@ -42,6 +59,7 @@ enum QuotaReport {
     }
 
     struct Result: Encodable {
+        let windowMinutes: Int
         let status: String
         let decision: String?
         var observedAt: Double?
@@ -50,11 +68,6 @@ enum QuotaReport {
         var ageSeconds: Int?
         let stopAtPercent: Int?
         let source: String
-        var exitCode: Int32 {
-            if status == "usage" { return 64 }
-            if status != "ok" { return 69 }
-            return decision == "stop" ? 1 : 0
-        }
 
         private enum Key: String, CodingKey {
             case v, status, decision, source, windowMinutes, observedAt, resetsAt, remainingPercent, ageSeconds, stopAtPercent
@@ -65,13 +78,49 @@ enum QuotaReport {
             try container.encode(status, forKey: .status)
             try container.encode(decision, forKey: .decision)
             try container.encode(source, forKey: .source)
-            try container.encode(10080, forKey: .windowMinutes)
+            try container.encode(windowMinutes, forKey: .windowMinutes)
             try container.encode(observedAt, forKey: .observedAt)
             try container.encode(resetsAt, forKey: .resetsAt)
             try container.encode(remainingPercent, forKey: .remainingPercent)
             try container.encode(ageSeconds, forKey: .ageSeconds)
             try container.encode(stopAtPercent, forKey: .stopAtPercent)
         }
+    }
+
+    // Single-window calls keep the original JSON shape. Both entries of a
+    // two-window report come from the same authenticated sample and clock.
+    struct Report: Encodable {
+        let windows: [Result]
+        var status: String {
+            let first = windows[0].status
+            return windows.allSatisfy { $0.status == first } ? first : "partial"
+        }
+        var decision: String? {
+            guard status == "ok" else { return "unknown" }
+            return windows.contains { $0.decision == "stop" } ? "stop" : windows[0].decision
+        }
+        var exitCode: Int32 {
+            if status == "usage" { return 64 }
+            if status != "ok" { return 69 }
+            return decision == "stop" ? 1 : 0
+        }
+        private enum Key: String, CodingKey { case v, source, status, decision, stopAtPercent, windows }
+        func encode(to encoder: Encoder) throws {
+            if windows.count == 1 { return try windows[0].encode(to:encoder) }
+            var container = encoder.container(keyedBy:Key.self)
+            try container.encode(2,forKey:.v)
+            try container.encode(windows[0].source,forKey:.source)
+            try container.encode(status,forKey:.status)
+            try container.encode(decision,forKey:.decision)
+            try container.encode(windows[0].stopAtPercent,forKey:.stopAtPercent)
+            try container.encode(windows,forKey:.windows)
+        }
+    }
+
+    private static func failure(_ reason: String, _ options: Options) -> Report {
+        Report(windows:options.selection.durations.map {
+            Result(windowMinutes:$0, status:reason, decision:"unknown", stopAtPercent:options.stop, source:options.source)
+        })
     }
 
     private static let byteLimit = 131072
@@ -99,11 +148,8 @@ enum QuotaReport {
         return data
     }
 
-    static func evaluate(_ data: Data?, at now: Date, options: Options, loginMark: String?) -> Result {
-        let source = options.source
-        func failure(_ reason: String) -> Result {
-            Result(status:reason, decision:"unknown", stopAtPercent:options.stop, source:source)
-        }
+    static func evaluate(_ data: Data?, at now: Date, options: Options, loginMark: String?) -> Report {
+        func failure(_ reason: String) -> Report { QuotaReport.failure(reason, options) }
         guard let data else { return failure("missing") }
         guard data.count <= byteLimit,
               let reading = try? JSONDecoder().decode(Observation.self,from:data) else { return failure("invalid") }
@@ -114,35 +160,42 @@ enum QuotaReport {
         if !options.stdin {
             guard let loginMark, reading.loginMark == loginMark else { return failure("scope_unknown") }
         }
-        guard let week = reading.week else { return failure("missing") }
-        guard reading.otherWindow?.windowDurationMins != 10080 else { return failure("invalid") }
-        return evaluate(week, sampled:reading.synced, now:now, options:options)
+        guard reading.otherWindow?.windowDurationMins != 10080,
+              reading.week == nil || reading.week?.windowDurationMins == 10080 else { return failure("invalid") }
+        return evaluate([reading.week,reading.otherWindow].compactMap { $0 },
+                        sampled:reading.synced, now:now, options:options)
     }
 
-    private static func evaluate(_ week: QuotaWindow, sampled: Date, now: Date, options: Options) -> Result {
+    private static func evaluate(_ windows: [QuotaWindow], sampled: Date, now: Date, options: Options) -> Report {
+        Report(windows:options.selection.durations.map { minutes in
+            let window = windows.first { $0.windowDurationMins == minutes }
+            return evaluate(window, minutes:minutes, sampled:sampled, now:now, options:options)
+        })
+    }
+
+    private static func evaluate(_ window: QuotaWindow?, minutes: Int, sampled: Date, now: Date, options: Options) -> Result {
         func failure(_ reason: String) -> Result {
-            Result(status:reason, decision:"unknown", stopAtPercent:options.stop, source:options.source)
+            Result(windowMinutes:minutes,status:reason, decision:"unknown", stopAtPercent:options.stop, source:options.source)
         }
-        guard week.windowDurationMins == 10080, let reset = week.resetsAt,
-              (0...100).contains(week.usedPercent), reset.isFinite else { return failure("invalid") }
+        guard let window else { return failure("missing") }
+        guard let reset = window.resetsAt, (0...100).contains(window.usedPercent),
+              reset.isFinite else { return failure("invalid") }
         guard reset > sampled.timeIntervalSince1970 else { return failure("expired") }
-        guard week.progress(at:sampled) != nil else { return failure("invalid") }
+        guard window.progress(at:sampled) != nil else { return failure("invalid") }
         let age = now.timeIntervalSince(sampled)
         guard age.isFinite, age >= 0 else { return failure("invalid") }
         guard now.timeIntervalSince1970 < reset else { return failure("expired") }
         guard age <= Double(options.maxAge) else { return failure("stale") }
         // Compare in source units, before formatting for display. Exactly 5% left
         // at a 5% threshold means stop. This is independent of background protection.
-        let decision = options.stop.map { week.usedPercent >= Double(100 - $0) ? "stop" : "above" }
-        return Result(status:"ok", decision:decision, observedAt:sampled.timeIntervalSince1970,
-                      resetsAt:reset, remainingPercent:100 - week.usedPercent, ageSeconds:Int(age),
+        let decision = options.stop.map { window.usedPercent >= Double(100 - $0) ? "stop" : "above" }
+        return Result(windowMinutes:minutes, status:"ok", decision:decision, observedAt:sampled.timeIntervalSince1970,
+                      resetsAt:reset, remainingPercent:100 - window.usedPercent, ageSeconds:Int(age),
                       stopAtPercent:options.stop, source:options.source)
     }
 
-    private static func live(_ options: Options, read: () throws -> Snapshot) -> Result {
-        func failure(_ reason: String) -> Result {
-            Result(status:reason, decision:"unknown", stopAtPercent:options.stop, source:"live")
-        }
+    private static func live(_ options: Options, read: () throws -> Snapshot) -> Report {
+        func failure(_ reason: String) -> Report { QuotaReport.failure(reason, options) }
         do {
             let value = try read()
             let received = Date()
@@ -150,8 +203,7 @@ enum QuotaReport {
                   !account.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
                 return failure("scope_unknown")
             }
-            guard let week = value.week else { return failure("missing") }
-            return evaluate(week,sampled:received,now:received,options:options)
+            return evaluate(value.windows,sampled:received,now:received,options:options)
         } catch ReadFailure.timeout { return failure("timeout") }
         catch ReadFailure.disconnected { return failure("disconnected") }
         catch ReadFailure.busy { return failure("busy") }
@@ -160,7 +212,7 @@ enum QuotaReport {
     }
 
     static func run(_ arguments: ArraySlice<String>, read: () throws -> Snapshot = Reader.freshSample) -> Int32 {
-        let result: Result
+        let result: Report
         if let options = Options(arguments) {
             if options.live {
                 result = live(options,read:read)
@@ -171,12 +223,12 @@ enum QuotaReport {
                     let last = options.stdin ? nil : AuthStamp.current()
                     result = evaluate(data,at:Date(),options:options,loginMark:first == last ? first?.mark : nil)
                 } catch {
-                    result = Result(status:"invalid", decision:"unknown", stopAtPercent:options.stop, source:options.source)
+                    result = failure("invalid",options)
                 }
             }
         } else {
-            result = Result(status:"usage", decision:"unknown", stopAtPercent:nil, source:"none")
-            let usage = "Usage: QuotaClock --quota-json [--stop-at 0..100] [--live | [--stdin] [--max-age 1..300]]\n"
+            result = Report(windows:[Result(windowMinutes:10080,status:"usage", decision:"unknown", stopAtPercent:nil, source:"none")])
+            let usage = "Usage: QuotaClock --quota-json [--window week|5h|both] [--stop-at 0..100] [--live | [--stdin] [--max-age 1..300]]\n"
             try? FileHandle.standardError.write(contentsOf:Data(usage.utf8))
         }
         do {

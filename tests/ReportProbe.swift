@@ -24,7 +24,7 @@ import Darwin
             precondition(value,"ReportProbe line \(line)")
             count += 1
         }
-        func report(used: Double, stop: Int, age: Double = 0, reset: Double = 3600) throws -> QuotaReport.Result {
+        func report(used: Double, stop: Int, age: Double = 0, reset: Double = 3600) throws -> QuotaReport.Report {
             let settings = QuotaReport.Options(["--quota-json","--stdin","--stop-at",String(stop)])!
             let week = QuotaWindow(usedPercent:used,windowDurationMins:10080,resetsAt:now.timeIntervalSince1970+reset)
             let item = WidgetData(week:week,synced:now.addingTimeInterval(-age),monthly:600,owner:owner)

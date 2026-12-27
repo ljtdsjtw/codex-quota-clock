@@ -65,6 +65,35 @@ enum OfflinePreview {
             .background(QuotaPalette(scheme: scheme).surface, in: RoundedRectangle(cornerRadius: 21))
     }
 
+    static func resetSamples() throws {
+        let rows = [("正常",22.0,80.0), ("五小时用尽",22,100),
+                    ("本周用尽",100,80), ("两个窗口用尽",100,100), ("重置后",22,0)]
+        let labels = rows.map { _, weekly, short in
+            MenuDisplay.both.text(week:Pace(duration:604800,remaining:302400,used:weekly / 100),
+                                  short:Pace(duration:18000,remaining:8100,used:short / 100), stale:false)
+        }
+        let font = Font(NSFont.menuBarFont(ofSize:0))
+        let widths = (labels + ["周 ↻ 6天23时 · 5h ↻ 4时59分","周 >99.9% · 5h <0.1%"]).map {
+            NSHostingView(rootView:Text($0).font(font).monospacedDigit().fixedSize()).fittingSize.width
+        }
+        precondition(widths.max()! <= 210)
+        print("Reset menu widths",widths)
+        let content = VStack(alignment:.leading,spacing:14) {
+            Text("周额度与五小时额度").font(.headline)
+            Divider()
+            ForEach(rows.indices,id:\.self) { i in
+                HStack {
+                    Text(rows[i].0).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(labels[i]).monospacedDigit().fixedSize()
+                }
+            }
+        }.font(font).padding(20).frame(width:370)
+            .background(Color(nsColor:.windowBackgroundColor))
+        try save(content,"menu-reset",.light)
+        try save(content,"menu-reset-dark",.dark)
+    }
+
     static func menuBudgetSamples() throws {
         let now = Date(timeIntervalSince1970:1_800_000_000)
         let font = Font(NSFont.menuBarFont(ofSize:0))
@@ -132,6 +161,7 @@ enum OfflinePreview {
         try CheckpointTests.run()
         _ = NSApplication.shared
         MenuTests.run()
+        try resetSamples()
         try menuBudgetSamples()
         try RefreshTests.run()
         try ServiceTests.run()

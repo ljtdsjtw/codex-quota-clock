@@ -29,7 +29,8 @@ let other = sample(60,40,120)
 let options: [(QuotaWindow?, String)] = [
     (nil,"none"), (week,"week"), (small,"short"), (other,"other"),
     (sample(10080,70,-2),"pastWeek"),(sample(300,10,-1),"pastShort"),
-    (sample(10080,101,500),"invalidWeek"),(sample(300,-1,500),"invalidShort")]
+    (sample(10080,101,500),"invalidWeek"),(sample(300,-1,500),"invalidShort"),
+    (sample(10080,100,46000),"emptyWeek"),(sample(300,100,600),"emptyShort")]
 var n = 0
 for (one, first) in options {
     for (two, second) in options {
@@ -47,17 +48,25 @@ for (one, first) in options {
                                       problem:state==1 ? "offline" : nil, wakePending:state==2)
                     let allowed = !ambiguous && route < 2
                     let stale = state==1 || sec>=1800 || (state==2 && sec>=300)
-                    let w = allowed && names.contains("week") && sec<46000
-                    let s = allowed && names.contains("short") && sec<600
+                    let w = allowed && (names.contains("week") || names.contains("emptyWeek")) && sec<46000
+                    let s = allowed && (names.contains("short") || names.contains("emptyShort")) && sec<600
+                    let w0 = w && names.contains("emptyWeek")
+                    let s0 = s && names.contains("emptyShort")
                     let budget = model.menuBudget(.budget,reserve:5)
                     let both = MenuDisplay.both.text(week:model.visibleWeek,short:model.shortPace,stale:model.stale)
                     let voice = model.menuAccessibility(.both)
-                    let want = w ? (s ? "周 78% · 5h 5%" : "周 78%") : s ? "5h 5%" : "额度"
+                    let weekText = !w0 ? "78%" : stale ? "0%" : "↻ " + MenuDisplay.countdown(Double(46000-sec))
+                    let shortText = !s0 ? "5%" : stale ? "0%" : "↻ " + MenuDisplay.countdown(Double(600-sec))
+                    let want = w ? "周 " + weekText + (s ? " · 5h " + shortText : "") : s ? "5h " + shortText : "额度"
                     precondition(both == ((w || s) && stale ? "上次 " : "") + want)
                     precondition(voice.contains("五小时")==s)
-                    precondition(voice.contains("78%")==w)
+                    precondition(voice.contains("78%") == (w && !w0))
+                    precondition(voice.contains("本周额度已用尽") == (w0 && !stale))
+                    precondition(voice.contains("五小时额度已用尽") == (s0 && !stale))
+                    let plain = MenuDisplay.both.text(week:model.visibleWeek,short:model.shortPace,stale:model.stale,resetWhenEmpty:false)
+                    precondition(!plain.contains("↻"))
                     precondition((budget != nil) == (w && !stale))
-                    if let budget { precondition(budget.units == 7300) }
+                    if let budget { precondition(budget.units == (w0 ? 0 : 7300)) }
                     n += 1
                 }
             }

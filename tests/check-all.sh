@@ -12,7 +12,8 @@ trap 'rm -rf "$work"' EXIT
 export HOME="$work" CODEX_HOME="$work" TZ=Asia/Shanghai
 export SWIFT_MODULECACHE_PATH="$work/modules" CLANG_MODULE_CACHE_PATH="$work/modules" CLOCK_BENCH=1
 export PYTHONDONTWRITEBYTECODE=1
-zsh tests/offline-check.sh ../预览-v1.25
+version=$(cut -d' ' -f1 packaging/version.txt)
+zsh tests/offline-check.sh "../预览-v${version%.*}"
 zsh tests/DailyCheck.sh
 python3 -I -B tests/ReportCheck.py
 python3 -B tests/reader_integration.py

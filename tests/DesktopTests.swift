@@ -52,6 +52,49 @@ enum DesktopTests {
         print(count, "geometry assertions")
     }
 
+    static func mainWindow() {
+        let screen = NSRect(x:0,y:0,width:1470,height:918)
+        let second = NSRect(x:-1440,y:-100,width:1440,height:818)
+        func fit(_ r: NSRect,_ screens: [NSRect]) -> NSRect? {
+            WindowPlacement.resolve(r,size:r.size,visibleFrames:screens)
+        }
+        let old = NSRect(x:8,y:-38,width:485,height:636)
+        check(fit(old,[screen]) == NSRect(x:8,y:0,width:485,height:636))
+        let left = NSRect(x:-690,y:-38,width:485,height:636)
+        check(fit(left,[screen,second]) == left)
+        check(fit(left,[screen]) == NSRect(x:0,y:0,width:485,height:636))
+        check(fit(.zero,[screen]) == nil)
+        check(fit(old,[]) == nil)
+        for h in stride(from:320,through:900,by:20) {
+            for x in stride(from:-2200,through:2000,by:125) {
+                for y in [-140,0,420,945] {
+                    let rect = NSRect(x:x,y:y,width:485,height:h)
+                    let moved = fit(rect,[screen,second])!
+                    check(screen.contains(moved) || second.contains(moved))
+                    check(moved.size == rect.size && fit(moved,[second,screen]) == moved)
+                }
+            }
+        }
+        // Use a hidden, unsaved window so the production probe receives
+        // real AppKit attach and resize events without moving the user's UI.
+        guard let area = NSScreen.main?.visibleFrame, area.width > 500, area.height > 440 else { return }
+        let box = NSRect(x:area.minX+8,y:area.minY-38,width:485,height:min(636,area.height-40))
+        let window = NSWindow(contentRect:box,styleMask:[.titled,.fullSizeContentView],backing:.buffered,defer:false)
+        window.contentView = NSHostingView(rootView:ClockViewport { Color.clear.frame(height:360) })
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.setFrame(box,display:false)
+        for height in [box.height,box.height-24] {
+            window.setFrame(NSRect(x:box.minX,y:box.minY,width:box.width,height:height),display:false)
+            let limit = Date(timeIntervalSinceNow:2)
+            while !area.contains(window.frame) && Date() < limit {
+                RunLoop.main.run(until:Date(timeIntervalSinceNow:0.04))
+            }
+            check(area.contains(window.frame))
+            check(!window.isVisible && window.frameAutosaveName.isEmpty)
+        }
+        print("Main window placement and resize checks passed")
+    }
+
     static func card(_ used: Double, _ monthly: Double, _ status: WeekStatus, ac: Bool) -> DesktopFeeContent {
         let now = Date(timeIntervalSince1970: 1800000000)
         let week = QuotaWindow(usedPercent: used, windowDurationMins: 10080, resetsAt: 1800000005)
@@ -109,6 +152,7 @@ enum DesktopTests {
         geometry()
         MotionTests.run()
         _ = NSApplication.shared
+        mainWindow()
         lifecycle()
         let large = card(99.99, 1000000, .outdated, ac: false)
         check(large.spoken.contains("上次剩余 小于0.1%") && large.spoken.contains("电池供电"))

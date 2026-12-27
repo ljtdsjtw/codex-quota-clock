@@ -25,7 +25,9 @@ for c in rows {
     let budget = WeeklyBudget(week:w, now:Date(timeIntervalSince1970:c.start), reserve:c.reserve, calendar:cal)!
     let p = w.progress(at:Date(timeIntervalSince1970:c.start))!
     let remainder = WeeklyBudget.Remainder(used:w.usedPercent,reserve:c.reserve)!
-    let menu = MenuDisplay.budget.text(week:p,short:nil,stale:false,budget:remainder)
+    let menu = MenuDisplay.budget.text(week:p,short:nil,stale:false,budget:remainder,resetWhenEmpty:false)
+    let automatic = MenuDisplay.budget.text(week:p,short:nil,stale:false,budget:remainder)
+    precondition(p.used == 1 ? automatic.hasPrefix("↻ ") : automatic == menu)
     let stale = MenuDisplay.budget.text(week:p,short:nil,stale:true,budget:remainder)
     precondition(menu == "周预算 " + budget.totalText)
     precondition(stale == "上次余 " + pct(p.quotaLeft))
@@ -87,7 +89,7 @@ def main():
         total,first,_,second,_=values[i*44+5]
         print(zone,day,f"{hours:g}h  {first/100:.2f}% + {second/100:.2f}% = {total/100:.2f}%")
     print(len(values),"native budgets checked against elapsed seconds and integer allocation.")
-    print(len(values)*3,"menu checks for fresh, stale and missing readings.")
+    print(len(values)*4,"menu checks for reset display on/off, stale and missing readings.")
 
 if __name__=="__main__":
     main()

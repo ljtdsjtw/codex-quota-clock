@@ -1,4 +1,4 @@
-"""Read only synthetic weekly cache files. Also tests the built app's stdin mode."""
+"""Check synthetic single and dual readings. The built app only receives stdin."""
 import hashlib
 import json
 import os
@@ -38,7 +38,7 @@ def regression(work, app=None):
                        check=True, env=env, cwd=ROOT)
         subprocess.run([binary,"--self-test"], check=True, cwd=work, env=env)
     count = 0
-    def run(status, code, data=None, args=("--stop-at","5"), *, remaining=None, decision="unknown"):
+    def run(status, code, data=None, args=("--stop-at","5"), *, remaining=None, decision="unknown", minutes=10080, pair=None):
         nonlocal count
         command = [binary, "--quota-json", *args]
         if data is not None:
@@ -54,10 +54,30 @@ def regression(work, app=None):
         for value in (SECRET, OWNER, str(work), "accountId", "historyPatch", "monthly"):
             assert value.encode() not in proc.stdout + proc.stderr
         value = json.loads(proc.stdout)
-        assert set(value) == KEYS and value["v"] == 1 and value["windowMinutes"] == 10080
         expect_source = "live" if "--live" in args else ("snapshot" if data is None else "stdin")
         assert value["source"] == ("none" if code == 64 else expect_source)
         assert value["status"] == status and value["decision"] == decision, value
+        if pair is not None:
+            assert set(value) == {"v","status","decision","source","stopAtPercent","windows"}
+            assert value["v"] == 2 and len(value["windows"]) == 2
+            stop = int(args[args.index("--stop-at")+1]) if "--stop-at" in args else None
+            assert value["stopAtPercent"] == stop
+            times = set()
+            for row, duration, (state, balance) in zip(value["windows"], (10080,300), pair):
+                assert set(row) == KEYS and row["v"] == 1 and row["windowMinutes"] == duration
+                assert row["status"] == state and row["source"] == value["source"] and row["stopAtPercent"] == stop
+                if balance is None:
+                    assert row["decision"] == "unknown"
+                    assert all(row[k] is None for k in ["observedAt","resetsAt","ageSeconds","remainingPercent"])
+                else:
+                    assert abs(row["remainingPercent"] - balance) < 1e-10
+                    assert row["decision"] == (None if stop is None else "stop" if balance <= stop else "above")
+                    assert row["observedAt"] <= time.time() < row["resetsAt"]
+                    times.add((row["observedAt"],row["ageSeconds"]))
+            assert len(times) <= 1
+            count += 1
+            return
+        assert set(value) == KEYS and value["v"] == 1 and value["windowMinutes"] == minutes
         if remaining is None:
             assert all(value[k] is None for k in ["observedAt","resetsAt","ageSeconds","remainingPercent"])
         else:
@@ -66,6 +86,10 @@ def regression(work, app=None):
             assert 0 <= value["ageSeconds"] <= 300
             assert value["stopAtPercent"] == (int(args[args.index("--stop-at")+1]) if "--stop-at" in args else None)
         count += 1
+    both = ("--window","both","--stop-at","5")
+    five = ("--window","5h","--stop-at","5")
+    def quick(used, reset=300):
+        return dict(usedPercent=used,windowDurationMins=300,resetsAt=time.time()+reset)
     if app is None:
         run("missing",69)
         assert not location.exists()
@@ -107,6 +131,9 @@ def regression(work, app=None):
         replacement.replace(login)
         assert mark() != old
         run("scope_unknown",69)
+        run("scope_unknown",69,args=both,pair=[("scope_unknown",None)]*2)
+        cache.write_text(json.dumps(fixture(loginMark=mark(), otherWindow=quick(99))))
+        run("ok",1,args=both,decision="stop",pair=[("ok",6),("ok",1)])
         cache.write_text(json.dumps(fixture(used=95,loginMark=mark())))
         run("ok",1,remaining=5,decision="stop")
         login.unlink()
@@ -140,10 +167,38 @@ def regression(work, app=None):
         run("usage",64,args=("--live","--max-age","30"))
         run("usage",64,args=("--live","--live"))
         run("usage",64,b"",args=("--live",))
+        for kind in ["above","primary"]:
+            scenario.write_text(kind)
+            run("ok",1,args=("--live",*both),decision="stop",pair=[("ok",6 if kind=="above" else 70),("ok",2)])
+        scenario.write_text("missing")
+        run("partial",69,args=("--live",*both),pair=[("missing",None),("ok",2)])
+        run("ok",1,args=("--live",*five),decision="stop",remaining=2,minutes=300)
+        for kind in ["busy","scope_unknown"]:
+            scenario.write_text(kind)
+            run(kind,69,args=("--live",*both),pair=[(kind,None)]*2)
         lines = (home/"events.report-peer").read_text().splitlines()
-        assert lines[1::2] == ["account/rateLimits/read"] * 13
+        assert lines[1::2] == ["account/rateLimits/read"] * 19
+        assert cache.read_bytes() == old
         assert all(line.startswith("pid ") for line in lines[::2])
         assert list(location.iterdir()) == [cache]
+    run("ok",0,fixture(otherWindow=quick(100)),args=("--window","week","--stop-at","5"),remaining=6,decision="above")
+    run("ok",1,fixture(week=None,otherWindow=quick(95)),five,remaining=5,decision="stop",minutes=300)
+    run("missing",69,fixture(),five,minutes=300)
+    run("ok",0,fixture(otherWindow=quick(100)),("--window","both"),decision=None,pair=[("ok",6),("ok",0)])
+    run("partial",69,fixture(),both,pair=[("ok",6),("missing",None)])
+    run("partial",69,fixture(week=None,otherWindow=quick(5)),both,pair=[("missing",None),("ok",95)])
+    run("partial",69,fixture(otherWindow=quick(100,-1)),both,pair=[("ok",6),("expired",None)])
+    run("partial",69,fixture(otherWindow=quick(50,20000)),both,pair=[("ok",6),("invalid",None)])
+    run("partial",69,fixture(otherWindow=quick(101)),both,pair=[("ok",6),("invalid",None)])
+    run("stale",69,fixture(age=200,otherWindow=quick(50)),both,pair=[("stale",None)]*2)
+    run("scope_unknown",69,fixture(owner=None,otherWindow=quick(50)),both,pair=[("scope_unknown",None)]*2)
+    run("invalid",69,fixture(otherWindow=fixture()["week"]),both,pair=[("invalid",None)]*2)
+    run("invalid",69,b"{}",both,pair=[("invalid",None)]*2)
+    for weekly in (0,94,95,100):
+        for short in (0,94.999,95,95.001,100):
+            stop = weekly>=95 or short>=95
+            run("ok",int(stop),fixture(weekly,otherWindow=quick(short)),both,
+                decision="stop" if stop else "above",pair=[("ok",100-weekly),("ok",100-short)])
     for used in (0, 20, 94, 94.999, 95, 95.001, 100):
         run("ok",int(used >= 95),fixture(used),remaining=100-used,decision="stop" if used >= 95 else "above")
     run("ok",0,fixture(100),args=(),remaining=0,decision=None)
@@ -165,6 +220,7 @@ def regression(work, app=None):
     for raw in (b"",b"{}",b"\xff",b"[]{",b" " * 131073, b"[]" * 10000):
         run("invalid",69,raw)
     for args in [("--stop-at",value) for value in ["-1","101","NaN","+1","1.0","１","5%","1e1",""]] + [
+            ("--window",),("--window","300"),("--window","both","--window","week"),
             ("--max-age","0"),("--max-age","301"),("--stop-at",), ("--max-age",),
             ("--stdin",),("--quota-json",),("--stop-at","1","--stop-at","2"),
             ("--max-age","2","--max-age","1"),("--private",SECRET)]:

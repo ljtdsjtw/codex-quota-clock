@@ -30,8 +30,23 @@ import SwiftUI
         check(sample(0.9999) == "<0.1% 少50pp")
         check(sample(0.0001) == ">99.9% 多50pp")
         check(sample(0, 604800) == "100% 持平")
-        check(sample(1, 1) == "0% 持平")
+        check(sample(1, 1) == "↻ <1分")
+        let empty = Pace(duration:604800,remaining:302400,used:1)
+        let spent = Pace(duration:18000,remaining:8100,used:1)
+        let almostSpent = Pace(duration:18000,remaining:8100,used:100.0.nextDown / 100)
+        check(MenuDisplay.both.text(week:week,short:spent,stale:false) == "周 78% · 5h ↻ 2时15分")
+        check(MenuDisplay.both.text(week:empty,short:short,stale:false) == "周 ↻ 3天12时 · 5h 5%")
+        check(MenuDisplay.both.text(week:empty,short:spent,stale:false) == "周 ↻ 3天12时 · 5h ↻ 2时15分")
+        check(MenuDisplay.both.text(week:nil,short:spent,stale:false) == "5h ↻ 2时15分")
+        check(MenuDisplay.both.text(week:week,short:almostSpent,stale:false) == "周 78% · 5h <0.1%")
+        check(MenuDisplay.both.text(week:empty,short:spent,stale:true) == "上次 周 0% · 5h 0%")
+        check(MenuDisplay.both.text(week:week,short:spent,stale:false,resetWhenEmpty:false) == "周 78% · 5h 0%")
+        check(MenuDisplay.budget.text(week:week,short:spent,stale:false,
+              budget:WeeklyBudget.Remainder(used:22,reserve:78)) == "周预算 0%")
         for mode in MenuDisplay.allCases {
+            check(mode.text(week:empty,short:nil,stale:false).contains("↻ 3天12时"))
+            check(!mode.text(week:empty,short:spent,stale:true).contains("↻"))
+            check(!mode.text(week:empty,short:spent,stale:false,resetWhenEmpty:false).contains("↻"))
             check(mode.text(week: week, short: short, stale: true).contains("上次"))
             check(mode.text(week: nil, short: short, stale: false) == (mode == .both ? "5h 5%" : "额度"))
             check(mode.text(week: nil, short: nil, stale: true) == "额度")
@@ -51,6 +66,20 @@ import SwiftUI
         let q = QuotaWindow(usedPercent: 90, windowDurationMins: 10080,
                             resetsAt: now.timeIntervalSince1970 + 86400)
         let quick = QuotaWindow(usedPercent: 40, windowDurationMins: 300, resetsAt: now.timeIntervalSince1970 + 1)
+        model.updated = now
+        let spentWeek = QuotaWindow(usedPercent:100,windowDurationMins:10080,resetsAt:q.resetsAt)
+        let spentShort = QuotaWindow(usedPercent:100,windowDurationMins:300,resetsAt:quick.resetsAt)
+        model.snapshot = Snapshot(accountId:nil,rateLimits:Limit(primary:spentShort,secondary:spentWeek),rateLimitsByLimitId:nil)
+        check(model.menuAccessibility(.both) == "本周额度已用尽，1 天后重置。五小时额度已用尽，不足 1 分钟后重置")
+        check(!model.menuAccessibility(.both,resetWhenEmpty:false).contains("已用尽"))
+        check(!model.menuAccessibility(.pace).contains("均匀进度"))
+        model.problem = "offline"
+        check(!model.menuAccessibility(.both).contains("已用尽"))
+        model.problem = nil
+        model.now = now.addingTimeInterval(1)
+        check(!model.menuAccessibility(.both).contains("五小时"))
+        model.now = now
+        model.updated = now.addingTimeInterval(20)
         model.snapshot = Snapshot(accountId: nil, rateLimits: Limit(primary: quick, secondary: q), rateLimitsByLimitId: nil)
         check(model.visibleWeek == nil && model.shortPace == nil)
         model.updated = now
@@ -99,10 +128,10 @@ import SwiftUI
             let current = QuotaWindow(usedPercent:used,windowDurationMins:10080,resetsAt:q.resetsAt)
             model.snapshot = Snapshot(accountId:nil,rateLimits:Limit(primary:current,secondary:nil),rateLimitsByLimitId:nil)
             let budget = model.menuBudget(.budget,reserve:reserve)
-            let label = MenuDisplay.budget.text(week:model.visibleWeek,short:nil,stale:model.stale,budget:budget)
+            let label = MenuDisplay.budget.text(week:model.visibleWeek,short:nil,stale:model.stale,budget:budget,resetWhenEmpty:false)
             if let budget {
                 check(budget.text == WeeklyBudget(week:current,now:now,reserve:reserve)?.totalText)
-                let voice = model.menuAccessibility(.budget,budget:budget)
+                let voice = model.menuAccessibility(.budget,budget:budget,resetWhenEmpty:false)
                 check(voice.contains("预留目标 \(reserve)%") && !voice.contains("<"))
                 if label.contains("<") { check(voice.contains("小于0.01%")) }
             }

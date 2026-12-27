@@ -1,8 +1,8 @@
 # Codex 额度时钟
 
-**v1.25.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.25.0/QuotaClock-1.25.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.25.0/QuotaClock-1.25.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.25.0)
+**v1.26.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.26.0/QuotaClock-1.26.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.26.0/QuotaClock-1.26.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.26.0)
 
-用 5% 作为收尾预留，余额剩 6.3% 时，菜单栏会显示「周预算 1.3%」。点开预算可以看到每天还能分配多少。
+菜单栏显示本周还剩多少额度。五小时额度用尽时，双窗口模式会显示「周 78% · 5h ↻ 2时15分」。收到新周期的读数后，倒计时换回余额。
 
 <p><img src="docs/panel.png" width="418" alt="主面板中的周余额、时间进度与五小时窗口"> <img src="docs/budget.png" width="310" alt="预留 5% 后按每天剩余时长分配预算"></p>
 
@@ -16,6 +16,15 @@
 两个版本均未经 Apple 公证。也可以按下文步骤从源码构建。
 
 ## 查看额度
+
+在「菜单栏显示」选择「周余额和 5 小时余额」。哪个窗口用尽，哪个窗口显示倒计时。若想一直看百分比，关闭「额度用尽时显示倒计时」。余额接近 0%、预算刚到预留线或同步失败时，菜单会保留原来的数值和状态。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/menu-reset-dark.png">
+  <img src="docs/menu-reset.png" width="370" alt="模拟菜单栏读数，展示正常、五小时用尽、本周用尽、同时用尽与重置后五种状态">
+</picture>
+
+主窗口会在打开和内容高度变化时检查屏幕边界，保留可见位置。接入或断开显示器后，超出显示区域的窗口会移回屏幕。
 
 主面板和桌面小组件显示本周剩余额度。横条表示还剩多少额度，竖线表示距重置还剩多少时间。例如，一周过半时额度还剩 78%，就比均匀进度多 28 个百分点。读数满 30 分钟时标记「待更新」，到达重置时间后等待新周期读数。
 
@@ -54,7 +63,7 @@ open "$HOME/Applications/额度时钟本机版.app"
 
 选择尚未使用的路径。脚本在本机编译并签名，无需开发者证书。数据目录为 `~/Library/Application Support/CodexQuotaClock-Local/`。菜单中的「刷新频率」只控制此版本的读取间隔。
 
-### 终端读周余额
+### 终端读额度
 
 本机版编译到上例路径后，可运行
 
@@ -63,26 +72,38 @@ clock="$HOME/Applications/额度时钟本机版.app/Contents/MacOS/QuotaClock"
 "$clock" --quota-json --stop-at 5
 ```
 
-命令返回一行 UTF-8 JSON，包含采样时间、重置时间和读数年龄。默认读上一次成功保存的快照（`source=snapshot`），只用登录文件元数据核对版本。默认接受 120 秒以内的读数，`--max-age` 允许 1 到 300 秒。没有可核对的文件标记或登录已变化会返回 `scope_unknown`。
+默认只查询周额度，返回一行 UTF-8 JSON，包含采样时间、重置时间和读数年龄。默认读上一次成功保存的快照（`source=snapshot`），只用登录文件元数据核对版本。默认接受 120 秒以内的读数，`--max-age` 允许 1 到 300 秒。没有可核对的文件标记或登录已变化会返回 `scope_unknown`。
 
 需要当前读数或只用钥匙串登录时，可选用实时查询。
 
 ```sh
 "$clock" --quota-json --live --stop-at 5
+"$clock" --quota-json --live --window 5h
+"$clock" --quota-json --live --window both --stop-at 5
 ```
 
-`--live` 单独启动本机 CLI，通过 `account/rateLimits/read` 查询周额度。结果标注 `source=live`，采样时间取本机收到响应的时刻。该选项独立于面板、历史记录和后台保护。查询失败会报告原因，保留原快照。与 `--stdin`、`--max-age` 互斥。
+`--live` 单独启动本机 CLI，通过 `account/rateLimits/read` 查询所选窗口。结果标注 `source=live`，采样时间取本机收到响应的时刻。该选项独立于面板、历史记录和后台保护。查询失败会报告原因，保留原快照。与 `--stdin`、`--max-age` 互斥。
 
-未指定 `--stop-at` 时，合法读数的 `decision` 是 `null`。指定 0 到 100 的整数时，检查的是剩余百分比。
+选择窗口时可使用下表中的参数。默认模式与 `--window week` 相同，快照、实时读取和标准输入都支持这三种选项。
+
+| 参数 | 返回值 |
+| --- | --- |
+| `--window week` | `v=1`，周额度，`windowMinutes=10080` |
+| `--window 5h` | `v=1`，五小时额度，`windowMinutes=300` |
+| `--window both` | `v=2`，`windows` 依次为周额度和五小时额度，两项共用一次采样，每项保留单窗口格式 |
+
+未指定 `--stop-at` 时，合法读数的 `decision` 是 `null`。指定 0 到 100 的整数时，按各自的剩余百分比判断。例如周额度剩 78%、五小时额度剩 2%，双窗口查询设置 `--stop-at 5` 会返回 `stop`。两个窗口都高于预留线时才返回 `above`。
+
+双窗口的两项状态不同时，顶层返回 `partial`、`unknown` 和退出码 69。仍可读取其中状态为 `ok` 的窗口。账户只提供周额度时，直接使用默认查询即可。
 
 | 退出码 | 字段 | 含义 |
 | --- | --- | --- |
 | 0 | `status=ok` | 未指定阈值，或 `decision=above` 表示采样时余额高于阈值 |
 | 1 | `decision=stop` | 采样时余额小于或等于阈值 |
-| 69 | `decision=unknown` | 实时查询失败、快照缺失、登录无法核对、过期、已重置或格式错误，余额为空 |
+| 69 | `decision=unknown` | 实时查询失败、快照缺失、登录无法核对、过期、已重置或格式错误，相应窗口余额为空 |
 | 64 | `status=usage` | 选项或数值错误 |
 
-`observedAt` 与 `resetsAt` 是 Unix 秒。最近一次同步失败、切换登录后尚未同步、多个任务同时运行时，采样值可能落后于当前账户。命令只给出采样时的判断。自动任务应检查退出码、`v=1`、数据来源和明确的判断结果，输出缺失或异常时暂停派发。独立的五小时窗口、后台保护和实际任务状态不在这条命令的判断范围内。
+`observedAt` 与 `resetsAt` 是 Unix 秒。最近一次同步失败、切换登录后尚未同步、多个任务同时运行时，采样值可能落后于当前账户。命令只给出采样时的判断。自动任务应检查退出码、对应的版本号、数据来源和判断结果。输出缺失或异常时暂停派发。查询不会更改后台保护或中断任务。
 
 离线验证可加 `--stdin`，从标准输入提供一份同格式的快照，结果标注 `source=stdin`。文件和标准输入均限制在 128 KiB。用 `python3 -I -B tests/ReportCheck.py` 在临时目录生成合成数据并复测。
 
@@ -140,14 +161,15 @@ zsh tests/check-all.sh --package
 
 ### 复核菜单、预算和阈值
 
-使用 Python 3.10 或更新版本与 macOS 开发工具，直接在仓库根目录运行。前两条编译当前源码中的相关函数。最后一条向指定的本机版发送模拟快照，只使用标准输入。
+使用 Python 3.10 或更新版本与 macOS 开发工具，直接在仓库根目录运行。前两条编译当前源码中的相关函数。后两条向指定的本机版发送模拟快照，只使用标准输入。
 
 ```sh
 python3 -I -B tests/budget_days.py
 python3 -I -B tests/window_modes.py
 python3 -I -B tests/budget_edges.py "$HOME/Applications/额度时钟本机版.app/Contents/MacOS/QuotaClock"
+python3 -I -B tests/dual_edges.py "$HOME/Applications/额度时钟本机版.app/Contents/MacOS/QuotaClock"
 ```
 
-本版复测覆盖 8 个时区、440 组跨日分配和 7,680 组窗口与读屏状态组合。程序对 303 个阈值输入的返回均符合预期。测试使用合成样本，未触发真实会话断开。
+本版复测覆盖 8 个时区、440 组跨日分配和 12,000 组窗口与读屏状态组合。303 组单窗口和 611 组双窗口测试覆盖了 0 到 100 的整数阈值、紧邻阈值的浮点数、缺失读数和过期读数。测试使用合成样本，未触发真实会话断开。
 
 独立开发的 macOS 工具，采用 [MIT 许可证](LICENSE)。
