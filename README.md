@@ -1,6 +1,6 @@
 # Codex 额度时钟
 
-**v1.29.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.29.0/QuotaClock-1.29.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.29.0/QuotaClock-1.29.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.29.0)
+**v1.30.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.30.0/QuotaClock-1.30.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.30.0/QuotaClock-1.30.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.30.0)
 
 菜单栏显示本周还剩多少额度。五小时额度用尽时，双窗口模式会显示「周 78% · 5h ↻ 2时15分」。收到新周期的读数后，倒计时换回余额。
 
@@ -70,6 +70,8 @@
 - **桌面与菜单栏**　小号和中号组件显示剩余额度、时间比例、重置日期、同步时刻和订阅费分摊。中号组件在读数有效时还会显示与均匀进度的差值。菜单栏显示可选图标和周余额、仅周余额、周余额和倒计时、周余额和五小时余额、周余额和进度差、周预算（扣除预留）。周预算沿用预算面板选定的预留目标，显示本周可分配的百分比。点开菜单可核对周余额与预留目标。比如余额 6.3%、预留 5% 时，菜单栏显示「周预算 1.3%」。同步失败或数据到期时撤下预算。进度差显示比均匀进度多或少几个百分点，pp 代表百分点。双窗口模式按实际返回的窗口显示。菜单栏读数和桌面实时金额卡都可以单独开关。接电时，实时卡上的新数字从上方落下，逐位击飞旧数字。使用电池或开启“减弱动态效果”时简化显示。
 
 ![示例金额进位时的数字动效](demo/digits.gif)
+
+1.30.0 把跳字动画交给系统图层播放。单个数字变化时，离屏测试进程每秒使用的 CPU 时间中位数从 28.18 毫秒降到 8.78 毫秒。[查看完整对照和复测方法](docs/amount-motion.md) · [下载离线实验](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.30.0/QuotaClock-1.30.0-motion-replay.zip)
 
 克隆后在浏览器打开 [互动动效演示](demo/index.html)，可以切换击飞力度或慢速重播。演示使用虚构金额。
 

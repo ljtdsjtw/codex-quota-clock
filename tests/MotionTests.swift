@@ -26,6 +26,28 @@ enum MotionTests {
         let single = CarrySchedule(before: Array("10.9901"), after: Array("10.9902"))
         check(single.duration < 0.372 && single.duration >= 0.371)
         check(single.starts.filter { $0 != nil }.count == 1)
+        let flight = ExitFlight(horizontal: -80, vertical: 210, spin: -1.5)
+        func incoming(_ t: Double) -> GlyphPose {
+            GlyphPose.incoming(t, fall: single.fall, weight: 0.5, unit: 0.24)
+        }
+        func outgoing(_ t: Double) -> GlyphPose {
+            GlyphPose.outgoing(t, fall: single.fall, unit: 0.24, flight: flight)
+        }
+        let hit = single.fall
+        check(incoming(-1).opacity == 0 && incoming(0).opacity == 0)
+        check(incoming(hit / 2).dy > 0 && incoming(hit / 2).sy > 1)
+        check(incoming(hit).dy == 0 && incoming(hit).tint == 0 && incoming(hit).opacity == 1)
+        check(outgoing(hit).dx == 0 && outgoing(hit).dy == 0 && outgoing(hit).opacity == 1)
+        let pressed = incoming(hit + 0.115 * CarrySchedule.settle)
+        check(pressed.sx > 1 && pressed.sy < 1 && pressed.dy == 0)
+        let bounced = incoming(hit + 0.42 * CarrySchedule.settle)
+        check(bounced.dy > 0 && bounced.sx == 1 && bounced.tint > 0)
+        let leaving = outgoing(hit + 0.70 * CarrySchedule.settle)
+        check(leaving.dy > 0 && leaving.dx < 0 && leaving.angle < 0 && leaving.sx < 1)
+        check(leaving.opacity > 0 && leaving.opacity < 1)
+        check(outgoing(single.duration).opacity == 0 && outgoing(1).opacity == 0)
+        let rest = incoming(single.duration)
+        check(rest.dy == 0 && rest.tint == 0 && rest.opacity == 1 && rest.sx == 1 && rest.sy == 1)
         for digits in 1...14 {
             let before = Array(String(repeating: "9", count: digits))
             let after = Array("1" + String(repeating: "0", count: digits))
