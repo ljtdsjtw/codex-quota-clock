@@ -22,7 +22,12 @@ except ImportError:
     ZstdError = OSError
 
 FILE_ID = re.compile(r"([0-9a-fA-F-]{36})\.jsonl(?:\.zst)?$")
-ROW_TYPE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
+# Skip only known, top-level shapes. A nested "type" can precede the
+# actual envelope, especially in re-serialized or extended usage records.
+_HEADER = (rb'^\s*\{\s*(?:"timestamp"\s*:\s*"[0-9T+Z.: -]{1,48}"\s*,\s*)?'
+           rb'(?:"ordinal"\s*:\s*[0-9]{1,19}\s*,\s*)?"type"\s*:\s*"')
+SKIP_BODY = re.compile(_HEADER + rb'(?:response_item|world_state|compacted)"\s*,')
+EVENT_TYPE = re.compile(_HEADER + rb'event_msg"\s*,\s*"payload"\s*:\s*\{\s*"type"\s*:\s*"([a-z0-9_]+)"')
 
 VERSION_NAME = re.compile(
     r"rollout-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-"
@@ -37,7 +42,7 @@ NON_COUNTER = re.compile(
 )
 MAX_LINE = 256 * 1024
 MAX_EVENT = 4 * 1024 * 1024
-INDEX_VERSION = 3
+INDEX_VERSION = 4
 BAD_UNICODE = re.compile(r"[\ud800-\udfff]")
 MAX_DATE = 253_402_300_800
 ROW_PROBLEM = "部分用量记录不完整"
@@ -211,7 +216,27 @@ def minute_hour(minute):
     return hour_start(minute)
 
 
-def credit(record, stamp, amount):
+def input_counts(usage, amount):
+    """Cached input is a subset of input. Never infer a missing count as zero."""
+    if not counter(amount) or not counter(usage.get("total_tokens")) or usage["total_tokens"] != amount:
+        return None  # Only part of this snapshot was credited.
+    inputs, cached = usage.get("input_tokens"), usage.get("cached_input_tokens")
+    if not counter(inputs) or not counter(cached) or not cached <= inputs <= amount:
+        return None
+    if "output_tokens" in usage:
+        output = usage["output_tokens"]
+        if not counter(output) or inputs + output != amount:
+            return None
+    return {"input": inputs, "cached": cached}
+
+
+def add_counts(previous, counts):
+    if previous is None or counts is None:
+        return None
+    return {key: previous[key] + counts[key] for key in ("input", "cached")}
+
+
+def credit(record, stamp, amount, usage):
     if not counter(amount) or not amount or amount > MAX_INTEGER - record["total"]:
         return
     minute = int(stamp // 60) * 60
@@ -219,6 +244,12 @@ def credit(record, stamp, amount):
     record["hours"][hour] = record["hours"].get(hour, 0) + amount
     key = str(minute)
     record["minutes"][key] = record["minutes"].get(key, 0) + amount
+    # Use the same accepted response as the minute buckets. Replacing the
+    # dictionaries keeps cached snapshots immutable across append scans.
+    counts = input_counts(usage, amount)
+    state = record["inputCache"]
+    record["inputCache"] = dict(total=add_counts(state["total"], counts),
+                                 turn=add_counts(state["turn"], counts), latest=counts)
     record["total"] += amount
     record["turnTokens"] += amount
     record["latest"] = amount
@@ -229,6 +260,27 @@ def set_turn(record, turn, stamp):
     if turn and record["turn"] != turn:
         record["turn"], record["turnTokens"] = turn, 0
         record["turnAt"] = int(uuid_time(turn) or stamp)
+        record["inputCache"] = dict(record["inputCache"], turn=dict(input=0, cached=0))
+
+
+def component_step(record, event, direct, usage):
+    """Check independent cumulative counters against this request's entire breakdown."""
+    payload = event["payload"]
+    cumulative = (payload.get("thread_token_usage") if direct else
+                  (payload.get("info") or {}).get("total_token_usage")) or {}
+    fields = ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")
+    key = "directComponents" if direct else "snapshotComponents"
+    previous = record.get(key)
+    current = [cumulative.get(k) for k in fields]
+    if not all(counter(x) for x in current):
+        record[key] = None
+        return False
+    record[key] = current
+    if not isinstance(previous, list) or len(previous) != len(fields) or not all(counter(x) for x in previous):
+        return False
+    return (input_counts(usage, usage.get("total_tokens")) is not None
+            and all(counter(usage.get(k)) and new-old == usage[k]
+                    for k, old, new in zip(fields, previous, current)))
 
 
 def usage_marker(record, event, stamp, direct, total, usage):
@@ -236,6 +288,7 @@ def usage_marker(record, event, stamp, direct, total, usage):
     fields = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
               "output_tokens", "reasoning_output_tokens", "total_tokens")
     values = [usage.get(name, 0) for name in fields]
+    step = component_step(record, event, direct, usage)
     if (not all(counter(n) for n in values) or not values[-1]
             or not counter(total) or total < values[-1]):
         return None
@@ -243,7 +296,7 @@ def usage_marker(record, event, stamp, direct, total, usage):
     turn = identifier(payload.get("turn_id")) or record["turn"]
     ordinal = event.get("ordinal")
     ref = identifier(payload.get("response_id"))
-    return dict(direct=direct, stamp=stamp, total=total, turn=turn,
+    return dict(direct=direct, stamp=stamp, total=total, turn=turn, componentStep=step,
                 response=hashlib.blake2s(ref.encode(), digest_size=12).hexdigest() if ref else "",
                 ordinal=ordinal if counter(ordinal) else None,
                 parts=values, detailed="input_tokens" in usage and "output_tokens" in usage)
@@ -258,14 +311,21 @@ def matches_marker(previous, current):
         return previous["response"] == current["response"]
     if previous["total"] == current["total"]:
         return previous["parts"][-1] == current["parts"][-1]
-    # After resume the two cumulative counters may have different baselines.
-    # Require matching component counts, same turn, near-simultaneous writes
-    # and adjacent ordinals when available. Never merge two named requests.
+    if (not current["turn"] or previous["turn"] != current["turn"]
+            or not previous["detailed"] or not current["detailed"]
+            or previous["parts"] != current["parts"]):
+        return False
     before, after = previous["ordinal"], current["ordinal"]
-    return (bool(current["turn"]) and previous["turn"] == current["turn"]
-            and previous["detailed"] and current["detailed"]
-            and previous["parts"] == current["parts"]
-            and abs(previous["stamp"] - current["stamp"]) <= 0.010
+    # A repeated snapshot can leave its cumulative series behind the direct
+    # series. Allow an intervening tool event only if both series independently
+    # advanced by the same input, cached input, output and total. Require the
+    # same turn, matching full request vectors and ordered, adjacent usage.
+    if (previous.get("componentStep") and current.get("componentStep")
+            and before is not None and after is not None and before < after
+            and previous["stamp"] <= current["stamp"]):
+        return True
+    # For older formats without a comparable baseline keep the strict rule.
+    return (abs(previous["stamp"] - current["stamp"]) <= 0.010
             and ((before is None and after is None) or
                  (before is not None and after == before + 1)))
 
@@ -308,7 +368,7 @@ def update_event(record, event, stamp, inherited=False):
         else:
             record["pending"] += amount
         set_turn(record, identifier(payload.get("turn_id")), stamp)
-        credit(record, stamp, amount)
+        credit(record, stamp, amount, payload["usage"])
         return
 
     # A rate-limit refresh can repeat the previous token counters.
@@ -356,19 +416,17 @@ def update_event(record, event, stamp, inherited=False):
         return
     if counter(amount) and amount:
         record["marker"] = marker
-    credit(record, stamp, amount)
+        set_turn(record, identifier(payload.get("turn_id")), stamp)
+    credit(record, stamp, amount, usage)
 
 
 def consume(record, line):
     head = line[:512]
-    kinds = ROW_TYPE.findall(head)
-    if kinds and kinds[0] not in (b"event_msg", b"session_meta", b"turn_context", b"token_usage_record"):
-        # A reordered JSON object can put payload.type before its envelope.
-        if kinds[0] not in (b"token_count", b"task_started"):
-            return
-    if kinds[:1] == [b"event_msg"] and len(kinds) > 1 and kinds[1] not in (b"token_count", b"task_started"):
-        if b'"token_count"' not in line and b'"task_started"' not in line:
-            return
+    if SKIP_BODY.match(head):
+        return
+    event = EVENT_TYPE.match(head)
+    if event and event[1] not in (b"token_count", b"task_started"):
+        return
     consume_event(record, json.loads(line))
 
 
@@ -441,15 +499,19 @@ def consume_event(record, event):
 def empty_record(ident, copied=()):
     return dict(id=ident, meta=False, account="", ownAccount="", parent="", born=uuid_time(ident), fork=False,
                inherited=False, turn="", turnTokens=0, turnAt=0, prev=None, latest=0, ordinal=-1,
+               inputCache=dict(total=dict(input=0, cached=0), turn=dict(input=0, cached=0), latest=None),
                latestAt=0, total=0, hours={}, minutes={}, weeks={}, offset=0, start=None,
                pending=0, responses={}, legacyTurns={}, copiedTurns=sorted(copied), skipping=False, oversized=False,
+               directComponents=None, snapshotComponents=None,
                malformed=False, base=None, paginated=False, firstOrdinal=None, marker=None, lastSnapshot=None)
 
 
 def broken_row(record):
     record["malformed"] = True
+    record["inputCache"] = dict(total=None, turn=None, latest=None)
     # A subsequent cumulative-only snapshot cannot locate the missing change.
-    record.update(prev=None, pending=0, marker=None, lastSnapshot=None)
+    record.update(prev=None, pending=0, marker=None, lastSnapshot=None,
+                  directComponents=None, snapshotComponents=None)
 
 
 def read_file(path, ident, cached, stat, copied=(), seed=None):
@@ -491,11 +553,9 @@ def read_file(path, ident, cached, stat, copied=(), seed=None):
                     rec["offset"], rec["skipping"] = consumed, not complete
                     continue
                 if not complete:
-                    if not parts and len(line) == MAX_LINE:
-                        kind = ROW_TYPE.search(line[:512])
-                        if kind and kind[1] in (b"response_item", b"world_state", b"compacted"):
-                            rec["offset"], rec["skipping"] = consumed, True
-                            continue
+                    if not parts and len(line) == MAX_LINE and SKIP_BODY.match(line[:512]):
+                        rec["offset"], rec["skipping"] = consumed, True
+                        continue
                     if len(parts) + len(line) > MAX_EVENT:
                         rec["offset"], rec["skipping"], rec["oversized"] = consumed, True, True
                         parts.clear()
@@ -532,6 +592,15 @@ def reusable(entry):
             "inherited", "born", "latest", "latestAt", "total", "oversized", "skipping", "copiedTurns",
             "malformed", "base", "paginated", "firstOrdinal", "marker", "lastSnapshot")):
         return False
+    counts = entry.get("inputCache")
+    if not isinstance(counts, dict) or set(counts) != {"total", "turn", "latest"}:
+        return False
+    for key, bound in (("total", "total"), ("turn", "turnTokens"), ("latest", "latest")):
+        item = counts[key]
+        if item is not None and not (isinstance(item, dict) and counter(item.get("cached"))
+                                     and counter(item.get("input")) and counter(entry.get(bound))
+                                     and item["cached"] <= item["input"] <= entry[bound]):
+            return False
     return (identifier(entry.get("id")) and counter(entry["offset"]) and counter(entry["size"])
             and counter(entry["total"]) and counter(entry["pending"]) and isinstance(entry["copiedTurns"], list)
             and all(isinstance(entry.get(k), dict) for k in ("minutes", "hours", "weeks", "responses", "legacyTurns")))

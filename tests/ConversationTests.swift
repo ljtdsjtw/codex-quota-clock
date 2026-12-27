@@ -11,22 +11,45 @@ enum ConversationTests {
         self.submit = submit
     }
 
-    static func fixture() throws -> LocalTokenHistory {
+    static func fixture(demo: Bool = false) throws -> LocalTokenHistory {
         var files = [String: Any](), chosen = [String: String](), names = [String: String]()
         let local = CurvePreview.midnight
         let autumn = CurvePreview.zone == "America/Los_Angeles"
         let dates = [local + (autumn ? 9000 : 5400), local + 5400, local - 60, local - 365 * 86400 - 60,
                      local - 366 * 86400, local - 367 * 86400]
-        let titles = ["统计表校对", "统计表校对", "统计表校对", "回归结果", "", "待处理"]
+        let titles = demo ? ["周报图表与数据核对", "菜单栏深色外观", "导出月度用量", "回归结果", "整理笔记", "批量扫描"] :
+            ["统计表校对", "统计表校对", "统计表校对", "回归结果", "", "待处理"]
         for i in dates.indices {
             let id = "sample-private-\(i)", t = dates[i]
-            let amount = i == 5 ? 0 : (i + 1) * 13910
+            let amount = i == 0 ? 84357 : (i == 5 ? 0 : (i + 1) * 13910)
             let turn = i == 0 ? local - 60 : t
             let minute = amount > 0 ? [String(t): amount] : [:]
             let hour = amount > 0 ? [String(t / 3600 * 3600): amount] : [:]
             files[id] = ["id": id, "account": "fake-account-id", "total": amount, "turnTokens": amount,
                          "turnAt": turn, "latestAt": amount > 0 ? t : 0, "latest": amount,
                          "minutes": minute, "hours": hour, "weeks": [:], "size": 0, "mtime": 0] as [String: Any]
+            if i == 0 {
+                var values = files[id] as! [String: Any]
+                values["turnTokens"] = 22820
+                values["latest"] = 5430
+                values["inputCache"] = ["total": ["input": 80000, "cached": 64000],
+                                        "turn": ["input": 21000, "cached": 19000],
+                                        "latest": ["input": 5000, "cached": 4800]]
+                files[id] = values
+            }
+            if i == 1 && demo {
+                var values = files[id] as! [String: Any]
+                let big: Int64 = 1_234_567_891
+                values["total"] = big
+                values["turnTokens"] = 1600
+                values["latest"] = 800
+                values["minutes"] = [String(t): big]
+                values["hours"] = [String(t / 3600 * 3600): big]
+                let totals: [String: Int64] = ["input": big-1000, "cached": big-1980]
+                let request: [String: Int64] = ["input": 780, "cached": 0]
+                values["inputCache"] = ["total": totals, "latest": request]
+                files[id] = values
+            }
             if !titles[i].isEmpty { names[id] = titles[i] }
             chosen[id] = id
         }
@@ -86,8 +109,15 @@ enum ConversationTests {
         }
         func update(_ query: String, _ index: Int?) {
             store.chatQuery = query
-            flush()
-            check(store.selectedChat == index.map { "sample-private-\($0)" })
+            let expected = index.map { "sample-private-\($0)" }
+            let timeout = ProcessInfo.processInfo.systemUptime + 2
+            repeat { flush(0.05) }
+            while store.selectedChat != expected && ProcessInfo.processInfo.systemUptime < timeout
+            if store.selectedChat != expected {
+                print("Query", query, "expected", expected ?? "nil", "actual", store.selectedChat ?? "nil")
+            }
+            check(store.selectedChat == expected)
+            flush(0.06)
         }
         let dark = CurvePreview.zone == "America/Los_Angeles"
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -122,7 +152,22 @@ enum ConversationTests {
         update("", 1)
         navigate(false); flush()
         check(store.selectedChat == "sample-private-0")
+        let focus = results.chat(store.selectedChat)
+        check(focus?.chatInput?.percentage == "80%")
+        check(focus?.turnInput?.percentage == "90.5%")
+        check(focus?.requestInput?.uncached == 200)
+        check(CachedInput(input: 0, cached: 0).percentage == "—")
+        check(CachedInput(input: 100, cached: 100).percentage == "100%")
+        check(CachedInput(input: 100, cached: 0).percentage == "0%")
+        check(CachedInput(input: 5000, cached: 1).percentage == "<0.1%")
+        check(CachedInput(input: .max, cached: .max - 1).percentage == ">99.9%")
+        check(CachedInput(input: 8, cached: 9).checked(against: 10) == nil)
+        check(CachedInput(input: 8, cached: 7).checked(against: 5) == nil)
         try save(dark ? "fold" : "same-title")
+        navigate(true); flush()
+        check(results.chat(store.selectedChat)?.chatInput == nil)
+        navigate(false); flush()
+        check(results.chat(store.selectedChat)?.chatInput?.uncached == 16000)
         update("待处理", 5)
         submit(); flush()
         check(opened == nil)
@@ -151,6 +196,16 @@ enum ConversationTests {
             check(opened == "demo-00000000")
             try performance()
         }
+        let demo = try fixture(demo: true)
+        store.previewWeeks(demo, asOf: CurvePreview.asOf.addingTimeInterval(3))
+        update("菜单栏", 1)
+        flush()
+        try save(dark ? "cache-edge-dark" : "cache-edge")
+        update("周报", 0)
+        submit(); flush()
+        update("", 0)
+        flush(0.4)
+        try save(dark ? "cache-dark" : "cache")
         check(!window.isVisible)
         try CurveTests.run()
         print("PASS", zone.identifier, "selection, metadata, keys, submit")

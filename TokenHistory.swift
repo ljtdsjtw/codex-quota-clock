@@ -94,7 +94,37 @@ struct AccountTokenHistory: Decodable {
     }
 }
 
+struct CachedInput: Decodable, Equatable {
+    let input: Int64
+    let cached: Int64
+    var uncached: Int64 { input - cached }
+    var fraction: Double? { input > 0 ? Double(cached) / Double(input) : nil }
+
+    var percentage: String {
+        guard let fraction else { return "—" }
+        if cached == 0 { return "0%" }
+        if cached == input { return "100%" }
+        let tenths = Int((fraction * 1000).rounded())
+        if tenths == 0 { return "<0.1%" }
+        if tenths == 1000 { return ">99.9%" }
+        return tenths.isMultiple(of: 10) ? "\(tenths / 10)%" : "\(tenths / 10).\(tenths % 10)%"
+    }
+
+    func checked(against tokens: Int64) -> Self? {
+        tokens > 0 && cached >= 0 && cached <= input && input <= tokens ? self : nil
+    }
+}
+
+struct ChatInputCache: Decodable {
+    let total, turn, latest: CachedInput?
+}
+
 struct ChatTokenUsage: Decodable, Identifiable {
+    private let inputCache: ChatInputCache?
+    var chatInput: CachedInput? { inputCache?.total?.checked(against: total) }
+    var turnInput: CachedInput? { turnAt > 0 ? inputCache?.turn?.checked(against: turnTokens) : nil }
+    var requestInput: CachedInput? { latestAt > 0 ? inputCache?.latest?.checked(against: latest) : nil }
+
     let id: String
     let account: String
     let total, latest, turnTokens: Int64

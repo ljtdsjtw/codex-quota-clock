@@ -18,6 +18,7 @@ xcrun swiftc Shared.swift APICreditLedger.swift tests/CreditBalanceTests.swift -
 "$work/credits"
 python3 -B tests/test_token_history.py
 python3 -B tests/test_history_integrity.py
+python3 -B tests/test_input_cache.py
 (cd guard && python3 -B -m unittest \
     test_sample_validation test_guard_control \
     test_quota_guard.TestGuard.test_threshold_changes_accounts_and_resets \

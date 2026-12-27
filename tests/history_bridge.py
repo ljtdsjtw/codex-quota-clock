@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from test_token_history import CHAT, BASE, event, usage
+from test_input_cache import sample
 from test_history_integrity import SECOND, THIRD, meta as page, path, request, snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,13 @@ struct VerifyHistory {
         precondition(index.issues.isEmpty == (CommandLine.arguments[4] == "clean"))
         precondition(index.minutes.values.reduce(0, +) == expected)
         precondition(index.hours.values.reduce(0, +) == expected)
+        if CommandLine.arguments.count == 6 {
+            let row = index.chats[0]
+            let actual = [row.chatInput, row.turnInput, row.requestInput].map {
+                $0.map { item in "\\(item.input)/\\(item.cached)/\\(item.uncached)/\\(item.percentage)" } ?? "-"
+            }.joined(separator: ",")
+            precondition(actual == CommandLine.arguments[5], "unexpected cache totals")
+        }
         let selected = index.chats.first?.id
         precondition(index.sourcesChanged(selected: selected, checkAll: true) == (CommandLine.arguments[2] == "changed"))
     }
@@ -47,9 +55,9 @@ def run():
             return subprocess.run([sys.executable, "-I", "-B", str(ROOT / "token_history.py")],
                                   env=env, input=previous, check=True, stdout=subprocess.PIPE).stdout
 
-        def verify(data, amount, changed=False, rows=1, partial=False):
+        def verify(data, amount, changed=False, rows=1, partial=False, cache=None):
             subprocess.run([str(binary), str(amount), "changed" if changed else "clean", str(rows),
-                            "partial" if partial else "clean"],
+                            "partial" if partial else "clean"] + ([cache] if cache else []),
                            env=env, input=data, check=True)
 
         file = root / "sessions" / ("rollout-demo-" + CHAT + ".jsonl")
@@ -98,6 +106,22 @@ def run():
         refreshed = scan(renamed)
         verify(refreshed, 45)
         print("12 Swift bridge checks passed with SQLite write-ahead logging")
+
+        file.write_bytes(meta + sample(1, 60000, 45000, 60001)
+                         + sample(2, 19000, 18000, 79002, turn="b")
+                         + sample(3, 1000, 1000, 80003, turn="b", direct=False))
+        exact = "80000/64000/16000/80%,20000/19000/1000/95%,1000/1000/0/100%"
+        snapshot1 = scan()
+        verify(snapshot1, 80003, cache=exact)
+        verify(scan(snapshot1), 80003, cache=exact)
+        with file.open("ab") as out:
+            out.write(sample(4, 50, None, 80054, turn="c"))
+        snapshot2 = scan(snapshot1)
+        verify(snapshot2, 80054, cache="-,-,-")
+        with file.open("ab") as out:
+            out.write(sample(5, 12, 0, 80067, turn="d"))
+        verify(scan(snapshot2), 80067, cache="-,12/0/12/0%,12/0/12/0%")
+        print("4 input cache bridge checks passed including unavailable counts and a real zero")
 
         pages = root / "pages"
         a, b, c = [path(pages, key) for key in (CHAT, SECOND, THIRD)]

@@ -671,12 +671,22 @@ private struct ConversationTokens: View {
             if chat.minutes.isEmpty {
                 Text("暂无已完成的请求").foregroundStyle(.secondary)
             } else {
-                CurveStat(title: "此对话累计", amount: chat.total, detail: chat.total.formatted() + " tokens")
-                HStack(alignment: .top, spacing: 10) {
-                    CurveStat(title: "最近一轮合计", amount: chat.turnAt > 0 ? chat.turnTokens : nil,
-                              detail: chat.turnAt > 0 ? "开始 " + time(chat.turnAt) : "暂无轮次")
-                    CurveStat(title: "最近一次模型请求", amount: chat.latestAt > 0 ? chat.latest : nil,
-                              detail: chat.latestAt > 0 ? "记录 " + time(chat.latestAt) : "等待读数")
+                HStack(alignment: .top, spacing: 8) {
+                    CurveStat(title: "对话累计", amount: chat.total, detail: chat.total.formatted() + " tokens")
+                    CurveStat(title: "最近一轮", amount: chat.turnAt > 0 ? chat.turnTokens : nil,
+                              detail: chat.turnAt > 0 ? time(chat.turnAt) + " 开始" : "暂无轮次")
+                    CurveStat(title: "最近请求", amount: chat.latestAt > 0 ? chat.latest : nil,
+                              detail: chat.latestAt > 0 ? time(chat.latestAt) : "等待读数")
+                }
+                Divider()
+                if chat.chatInput != nil || chat.turnInput != nil || chat.requestInput != nil {
+                    CacheBreakdown(chat: chat)
+                } else {
+                    HStack {
+                        Text("输入缓存").font(.headline)
+                        Spacer()
+                        Text("暂无明细").foregroundStyle(.secondary)
+                    }
                 }
                 ConversationPeak(chat: chat, asOf: asOf).id(chat.id)
             }
@@ -685,6 +695,78 @@ private struct ConversationTokens: View {
 
     private func time(_ stamp: Int) -> String {
         ConversationDisplay.time(stamp, asOf: asOf, zone: zone, seconds: true)
+    }
+}
+
+private struct CacheBreakdown: View {
+    let chat: ChatTokenUsage
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 0) {
+                Text("输入缓存").font(.headline)
+                Spacer()
+                Text("tokens").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                Text("命中率").frame(width: 148, alignment: .trailing)
+                ForEach(["输入合计", "已缓存", "未缓存"], id: \.self) { title in
+                    Text(title).frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+            row("对话累计", chat.chatInput)
+            row("最近一轮", chat.turnInput)
+            row("最近请求", chat.requestInput)
+        }
+    }
+
+    private func count(_ value: Int64?) -> some View {
+        let exact = value?.formatted() ?? "—"
+        return ViewThatFits(in: .horizontal) {
+            Text(exact).fixedSize()
+            Text(value.map(curveTokens) ?? "—").lineLimit(1).minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .help(exact)
+    }
+
+    private func row(_ title: String, _ item: CachedInput?) -> some View {
+        let rate = item?.percentage ?? "—"
+        return HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Text(title).font(.caption).frame(width: 46, alignment: .leading)
+                GeometryReader { geometry in
+                    if let fraction = item?.fraction {
+                        Capsule().fill(Color.secondary.opacity(0.16))
+                        Capsule().fill(tokenTeal).frame(width: geometry.size.width * fraction)
+                    }
+                }.frame(height: 5)
+                Text(rate).fontWeight(.medium).frame(width: 50, alignment: .trailing)
+            }.frame(width: 148)
+            count(item?.input)
+            count(item?.cached)
+            count(item?.uncached)
+        }
+        .font(.system(size: 11)).monospacedDigit()
+        .textSelection(.enabled)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title + "输入缓存")
+        .accessibilityValue(description(item))
+        .contextMenu {
+            if let item {
+                Button("复制\(title)输入明细") {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    board.setString(title + "　" + description(item), forType: .string)
+                }
+            }
+        }
+    }
+
+    private func description(_ item: CachedInput?) -> String {
+        guard let item else { return "暂无记录" }
+        let rate = item.input == 0 ? "无输入" : "命中率 \(item.percentage)"
+        return "\(rate)，输入 \(item.input)，已缓存 \(item.cached)，未缓存 \(item.uncached)"
     }
 }
 
@@ -700,13 +782,17 @@ private struct ConversationPeak: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
+            Divider()
             if let peak {
-                Divider()
-                Text("最高小时　" + ConversationDisplay.peak(peak.key, zone: zone)).font(.caption)
-                Text(peak.value.formatted() + " tokens").font(.callout.weight(.semibold))
-                    .monospacedDigit().textSelection(.enabled)
+                HStack {
+                    Text("最高小时　" + ConversationDisplay.peak(peak.key, zone: zone))
+                    Spacer(minLength: 4)
+                    Text(peak.value.formatted() + " tokens").fontWeight(.semibold)
+                        .monospacedDigit().textSelection(.enabled)
+                }.font(.caption)
             }
         }
+        .frame(minHeight: 22, alignment: .top)
         .task(id: Stamp(date: asOf, zone: zone)) {
             let minutes = chat.minutes, date = asOf, timeZone = zone
             let result = await Task.detached(priority: .userInitiated) {
