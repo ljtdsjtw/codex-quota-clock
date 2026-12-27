@@ -19,6 +19,7 @@ enum QuotaReport {
         var selection = Selection.week
         var stop: Int?
         var maxAge = 120
+        var includeResets = false
         var stdin = false
         var live = false
         var source: String { live ? "live" : (stdin ? "stdin" : "snapshot") }
@@ -30,6 +31,7 @@ enum QuotaReport {
             while let flag = args.popFirst() {
                 guard seen.insert(flag).inserted else { return nil }
                 if flag == "--stdin" { stdin = true; continue }
+                if flag == "--include-resets" { includeResets = true; continue }
                 if flag == "--live" { live = true; continue }
                 if flag == "--window" {
                     guard let raw = args.popFirst(), let value = Selection(rawValue:raw) else { return nil }
@@ -56,6 +58,7 @@ enum QuotaReport {
         let loginMark: String?
         let week: QuotaWindow?
         let otherWindow: QuotaWindow?
+        let savedResets: SavedResets?
     }
 
     struct Result: Encodable {
@@ -91,6 +94,7 @@ enum QuotaReport {
     // two-window report come from the same authenticated sample and clock.
     struct Report: Encodable {
         let windows: [Result]
+        var savedResets: SavedResets? = nil
         var status: String {
             let first = windows[0].status
             return windows.allSatisfy { $0.status == first } ? first : "partial"
@@ -104,8 +108,12 @@ enum QuotaReport {
             if status != "ok" { return 69 }
             return decision == "stop" ? 1 : 0
         }
-        private enum Key: String, CodingKey { case v, source, status, decision, stopAtPercent, windows }
+        private enum Key: String, CodingKey { case v, source, status, decision, stopAtPercent, windows, savedResets }
         func encode(to encoder: Encoder) throws {
+            if let savedResets {
+                var container = encoder.container(keyedBy:Key.self)
+                try container.encode(savedResets,forKey:.savedResets)
+            }
             if windows.count == 1 { return try windows[0].encode(to:encoder) }
             var container = encoder.container(keyedBy:Key.self)
             try container.encode(2,forKey:.v)
@@ -163,14 +171,21 @@ enum QuotaReport {
         guard reading.otherWindow?.windowDurationMins != 10080,
               reading.week == nil || reading.week?.windowDurationMins == 10080 else { return failure("invalid") }
         return evaluate([reading.week,reading.otherWindow].compactMap { $0 },
-                        sampled:reading.synced, now:now, options:options)
+                        sampled:reading.synced, now:now, options:options, resets:reading.savedResets)
     }
 
-    private static func evaluate(_ windows: [QuotaWindow], sampled: Date, now: Date, options: Options) -> Report {
-        Report(windows:options.selection.durations.map { minutes in
+    private static func evaluate(_ windows: [QuotaWindow], sampled: Date, now: Date, options: Options,
+                                 resets: SavedResets?) -> Report {
+        // The count belongs to the account, even for a partial dual-window
+        // response. Require a fresh, scoped sample with a usable window.
+        var report = Report(windows:options.selection.durations.map { minutes in
             let window = windows.first { $0.windowDurationMins == minutes }
             return evaluate(window, minutes:minutes, sampled:sampled, now:now, options:options)
         })
+        if options.includeResets, resets?.availableCount != nil, report.windows.contains(where: { $0.status == "ok" }) {
+            report.savedResets = resets
+        }
+        return report
     }
 
     private static func evaluate(_ window: QuotaWindow?, minutes: Int, sampled: Date, now: Date, options: Options) -> Result {
@@ -203,7 +218,8 @@ enum QuotaReport {
                   !account.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
                 return failure("scope_unknown")
             }
-            return evaluate(value.windows,sampled:received,now:received,options:options)
+            return evaluate(value.windows,sampled:received,now:received,options:options,
+                            resets:value.rateLimitResetCredits)
         } catch ReadFailure.timeout { return failure("timeout") }
         catch ReadFailure.disconnected { return failure("disconnected") }
         catch ReadFailure.busy { return failure("busy") }
@@ -228,7 +244,7 @@ enum QuotaReport {
             }
         } else {
             result = Report(windows:[Result(windowMinutes:10080,status:"usage", decision:"unknown", stopAtPercent:nil, source:"none")])
-            let usage = "Usage: QuotaClock --quota-json [--window week|5h|both] [--stop-at 0..100] [--live | [--stdin] [--max-age 1..300]]\n"
+            let usage = "Usage: QuotaClock --quota-json [--window week|5h|both] [--stop-at 0..100] [--include-resets] [--live | [--stdin] [--max-age 1..300]]\n"
             try? FileHandle.standardError.write(contentsOf:Data(usage.utf8))
         }
         do {

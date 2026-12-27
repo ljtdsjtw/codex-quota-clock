@@ -265,6 +265,9 @@ final class QuotaArchive {
                                       owner: lastWeek.owner ?? WeekHistory.key(snapshot.accountId))
                 data.historyPatch = patch
                 data.loginMark = snapshot.loginMark
+                if data.owner != nil, snapshot.rateLimitResetCredits?.availableCount != nil {
+                    data.savedResets = snapshot.rateLimitResetCredits
+                }
                 result.changes = QuotaChange.record(previous: previous, current: data)
                 if !result.changes.isEmpty { data.changes = result.changes }
                 try data.save()

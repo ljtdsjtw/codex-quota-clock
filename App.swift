@@ -119,6 +119,7 @@ struct MenuControls: View {
             Text((model.stale ? "5 小时上次剩余 " : "5 小时剩余 ") + pct(p.quotaLeft) +
                  "  ·  " + durationText(p.remaining) + "后重置")
         }
+        if let scope = model.resetScope { Text(scope.label) }
         if let date = model.updated { Text("上次同步 " + syncStamp(date, at: model.now)) }
         Divider()
         Button("打开额度面板") {

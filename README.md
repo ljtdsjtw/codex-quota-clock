@@ -1,6 +1,6 @@
 # Codex 额度时钟
 
-**v1.31.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.31.0/QuotaClock-1.31.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.31.0/QuotaClock-1.31.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.31.0)
+**v1.32.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.32.0/QuotaClock-1.32.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.32.0/QuotaClock-1.32.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.32.0)
 
 菜单栏显示本周还剩多少额度。五小时额度用尽时，双窗口模式会显示「周 78% · 5h ↻ 2时15分」。收到新周期的读数后，倒计时换回余额。
 
@@ -14,6 +14,17 @@
 | 完整版 | Apple Silicon、Intel | 额外提供系统小组件和后台保护。按[安装说明](packaging/INSTALL.md)用自己的 Apple Development 证书签名。 |
 
 两个版本均未经 Apple 公证。也可以按下文步骤从源码构建。
+
+## 重置次数
+
+面板右上角和菜单里显示“已存 2 次重置”。点开面板上的次数，就能按到期先后查看每次重置的获得和到期时间。下图使用模拟数据。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/reset-dates-dark.png">
+  <img width="368" src="docs/reset-dates.png" alt="重置明细，左侧是获得时间，右侧是到期时间">
+</picture>
+
+次数随常规刷新更新，点开时才读取时间明细。[查看面板和读取规则](docs/saved-resets.md) · [下载独立实验包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.32.0/QuotaClock-1.32.0-reset-replay.zip)
 
 ## 看余额够不够用
 
@@ -115,6 +126,8 @@ clock="$HOME/Applications/额度时钟本机版.app/Contents/MacOS/QuotaClock"
 
 默认只查询周额度，返回一行 UTF-8 JSON，包含采样时间、重置时间和读数年龄。默认读上一次成功保存的快照（`source=snapshot`），只用登录文件元数据核对版本。默认接受 120 秒以内的读数，`--max-age` 允许 1 到 300 秒。没有可核对的文件标记或登录已变化会返回 `scope_unknown`。
 
+加 `--include-resets` 可以同时读取已存的重置次数。`savedResets.availableCount` 为 0 表示账户明确返回零。缺少次数时省略 `savedResets`。参见[返回条件与示例](docs/saved-resets.md)。
+
 需要当前读数或只用钥匙串登录时，可选用实时查询。
 
 ```sh
@@ -199,6 +212,14 @@ zsh tests/check-all.sh --package
 ```
 
 第一条用临时样本验证读取、历史、图表、预算、费用账本和保护判断，输出浅色和深色 PNG 到源码上一级目录。若本机安装了 CLI，同时核对其协议。第二条另在临时目录构建本机版和双架构安装包，验证签名、文件和架构。两条命令都不会运行安装器、请求真实账户或对正在运行的会话发信号。
+
+### 复核已存重置
+
+```sh
+python3 -IB tests/reset_replay.py --output ../resets-preview
+```
+
+检查常规读取、按需明细、登录切换、取消、快照兼容性和命令行格式。输出 12 张深浅色面板与明细预览。已有辅助功能权限时还会核对次数和每行日期的读屏标签。
 
 ### 复核额度提醒
 

@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import CryptoKit
+import os
 
 struct Limit: Codable {
     var limitId: String? = nil
@@ -16,7 +17,11 @@ struct Snapshot: Codable {
     // Bound locally after the RPC. Never accept this field from the server or
     // include it in a guard reply.
     var loginMark: String? = nil
-    private enum CodingKeys: String, CodingKey { case accountId, rateLimits, rateLimitsByLimitId }
+    var rateLimitResetCredits: SavedResets? = nil
+    var restoredOwner: String? = nil
+    private enum CodingKeys: String, CodingKey {
+        case accountId, rateLimits, rateLimitsByLimitId, rateLimitResetCredits
+    }
     var codexLimit: Limit {
         let missing = Limit(primary: nil, secondary: nil)
         if let codex = rateLimitsByLimitId?["codex"] {
@@ -65,11 +70,10 @@ struct AuthStamp: Equatable {
     }
 }
 
-final class ReadCancellation {
-    private let lock = NSLock()
-    private var stopped = false
-    var cancelled: Bool { lock.withLock { stopped } }
-    func cancel() { lock.withLock { stopped = true } }
+final class ReadCancellation: Sendable {
+    private let stopped = OSAllocatedUnfairLock(initialState: false)
+    var cancelled: Bool { stopped.withLock { $0 } }
+    func cancel() { stopped.withLock { $0 = true } }
     func check() throws { if cancelled { throw CancellationError() } }
 }
 
@@ -95,6 +99,21 @@ final class Reader {
         let reader = Reader()
         defer { reader.close() }
         return try reader.read()
+    }
+
+    // The optional detail lookup has its own cancellable connection. Automatic
+    // polls below always keep excludeResetCreditDetails enabled.
+    static func resetDetails(login: String?, cancellation: ReadCancellation,
+                             executable: String? = nil, timeout: TimeInterval = 18) throws -> ResetInventory {
+        try cancellation.check()
+        guard login == AuthStamp.current()?.mark else { throw QuotaError("登录已更新") }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let connection = try QuotaConnection(executable: executable, deadline: deadline, cancellation: cancellation)
+        let result: ResetInventory = try connection.request("account/rateLimits/read",
+            params: ["excludeResetCreditDetails": false], deadline: deadline)
+        try cancellation.check()
+        guard login == AuthStamp.current()?.mark else { throw QuotaError("登录已更新") }
+        return result
     }
 
     static func accountTokenHistory(_ cancellation: ReadCancellation, executable: String? = nil,
@@ -293,5 +312,73 @@ private final class QuotaConnection {
             do { return try decoder.decode(Reply<Value>.self, from: line).result }
             catch { throw ReadFailure.invalid }
         }
+    }
+}
+
+// Decode details only for an explicit inspection. The result keeps dates,
+// never the backend's grant IDs, display text or descriptions.
+struct ResetInventory: Decodable {
+    struct Dates: Equatable {
+        let granted: Date
+        let expires: Date?
+    }
+    let accountId: String?
+    let count: Int64?
+    private let dates: [Dates]
+
+    private enum Key: CodingKey { case accountId, rateLimitResetCredits, credits }
+
+    private struct Row: Decodable {
+        let id: String
+        let status: String
+        let resetType: String
+        let grantedAt: Int64
+        let expiresAt: Int64?
+        // A missing date isn't evidence of an unlimited lifetime.
+        let knowsExpiry: Bool
+        private enum Key: CodingKey { case id, status, resetType, grantedAt, expiresAt }
+
+        init(from decoder: Decoder) throws {
+            let keys = try decoder.container(keyedBy: Key.self)
+            id = try keys.decode(String.self, forKey:.id)
+            status = try keys.decode(String.self, forKey:.status)
+            resetType = try keys.decode(String.self, forKey:.resetType)
+            grantedAt = try keys.decode(Int64.self, forKey:.grantedAt)
+            expiresAt = try keys.decodeIfPresent(Int64.self, forKey:.expiresAt)
+            knowsExpiry = keys.contains(.expiresAt)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let keys = try decoder.container(keyedBy:Key.self)
+        accountId = try keys.decodeIfPresent(String.self, forKey:.accountId)
+        let total = try keys.decodeIfPresent(SavedResets.self, forKey:.rateLimitResetCredits)?.availableCount
+        count = total
+        guard let total, total > 0,
+              let summary = try? keys.nestedContainer(keyedBy:Key.self, forKey:.rateLimitResetCredits),
+              let rows = try? summary.decode([Row].self, forKey:.credits) else {
+            dates = []
+            return
+        }
+        let occurrences = Dictionary(grouping: rows, by: \.id)
+        let valid = rows.compactMap { row -> Dates? in
+            guard row.status == "available", row.resetType == "codexRateLimits",
+                  row.knowsExpiry, row.grantedAt > 0, row.grantedAt < 253402300800,
+                  !row.id.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+                  occurrences[row.id]?.count == 1 else { return nil }
+            if let end = row.expiresAt, end <= row.grantedAt || end >= 253402300800 { return nil }
+            return Dates(granted:Date(timeIntervalSince1970:Double(row.grantedAt)),
+                         expires:row.expiresAt.map { Date(timeIntervalSince1970:Double($0)) })
+        }
+        dates = valid.count > total ? [] : valid.sorted {
+            if $0.expires == $1.expires { return $0.granted < $1.granted }
+            guard let lhs = $0.expires else { return false }
+            guard let rhs = $1.expires else { return true }
+            return lhs < rhs
+        }
+    }
+
+    func available(at now: Date) -> [Dates] {
+        dates.filter { $0.granted <= now && ($0.expires.map { $0 > now } ?? true) }
     }
 }

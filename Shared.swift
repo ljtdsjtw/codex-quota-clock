@@ -210,6 +210,23 @@ struct HistoryPatch: Codable {
     var file: String { alternate ? "history-next.json" : "history.json" }
 }
 
+// This optional field can be absent, explicitly zero, or malformed on an
+// otherwise valid reading. Never use credits.count as an estimate.
+struct SavedResets: Codable, Equatable {
+    let availableCount: Int64?
+
+    private enum CodingKeys: CodingKey { case availableCount }
+
+    init(from decoder: Decoder) {
+        if let fields = try? decoder.container(keyedBy: CodingKeys.self),
+           let count = try? fields.decode(Int64.self, forKey: .availableCount), count >= 0 {
+            availableCount = count
+        } else {
+            availableCount = nil
+        }
+    }
+}
+
 struct WidgetData: Codable {
     let week: QuotaWindow?
     let synced: Date
@@ -224,6 +241,8 @@ struct WidgetData: Codable {
     var historyPatch: HistoryPatch? = nil
     // Opaque file revision for detecting a login switch after sampling.
     var loginMark: String? = nil
+
+    var savedResets: SavedResets? = nil
 
     // Two missing stamps tell us nothing about account continuity.
     // A new foreground session waits for its first observed sample in that case.

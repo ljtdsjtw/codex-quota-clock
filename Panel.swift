@@ -93,7 +93,8 @@ final class Model: ObservableObject {
     private func restore(_ cached: WidgetData, history: WeekHistory) {
         snapshot = Snapshot(accountId: nil, rateLimits: Limit(planType: cached.planType,
                             primary: cached.week, secondary: cached.otherWindow), rateLimitsByLimitId: nil,
-                            loginMark:cached.loginMark)
+                            loginMark:cached.loginMark, rateLimitResetCredits:cached.savedResets,
+                            restoredOwner:cached.owner)
         updated = cached.synced
         self.history = history
         changes = cached.owner == nil ? [] : (cached.changes ?? [])
@@ -512,6 +513,12 @@ struct Panel: View {
             }
         }
     }
+    @ViewBuilder private var savedResets: some View {
+        if let scope = model.resetScope {
+            SavedResetButton(scope:scope, refresh:model.refresh).id(scope)
+        }
+    }
+
     @State private var showBudget = false
     @AppStorage("weeklyBudgetReserve") private var reserve = 5
     @State private var editing = false
@@ -550,33 +557,35 @@ struct Panel: View {
             }.controlSize(.small)
             if let week = model.snapshot?.week, let p = model.visibleWeek, let reset = week.resetsAt {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack {
-                                Text(model.stale ? "上次剩余" : "本周剩余").font(.headline)
-                                if model.stale {
-                                    Text(model.fetching ? "同步中" : (model.issueBadge ?? (model.problem == nil ? "待更新" : "同步失败"))).font(.callout.bold()).foregroundStyle(brass)
-                                } else {
-                                    Button("预算") { showBudget = true }
-                                        .buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(teal)
-                                        .accessibilityLabel("分配本周剩余额度")
-                                        .popover(isPresented: $showBudget) {
-                                            BudgetPopover(model: model, reserve: $reserve)
-                                        }
-                                }
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text(model.stale ? "上次剩余" : "本周剩余").font(.headline)
+                            if model.stale {
+                                Text(model.fetching ? "同步中" : (model.issueBadge ?? (model.problem == nil ? "待更新" : "同步失败"))).font(.callout.bold()).foregroundStyle(brass)
+                            } else {
+                                Button("预算") { showBudget = true }
+                                    .buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(teal)
+                                    .accessibilityLabel("分配本周剩余额度")
+                                    .popover(isPresented: $showBudget) {
+                                        BudgetPopover(model: model, reserve: $reserve)
+                                    }
+                                Spacer()
+                                savedResets
                             }
+                        }
+                        HStack(alignment: .bottom) {
                             let balance = WeeklyBudget.Remainder(used:week.usedPercent, reserve:reserve)?.balanceText ?? pct(p.quotaLeft)
                             Text(balance)
                                 .font(.system(size: 48, weight: .semibold, design: .rounded))
                                 .monospacedDigit().foregroundStyle(teal)
                                 .accessibilityLabel((model.stale ? "上次剩余 " : "本周剩余 ") +
                                     balance.replacingOccurrences(of:"<",with:"小于").replacingOccurrences(of:">",with:"大于"))
-                        }.accessibilityElement(children: .contain)
-                        Spacer(minLength: 6)
-                        VStack(alignment: .trailing, spacing: 4) {
-                            Text(durationText(p.remaining) + "后重置").font(.headline)
-                            Text(ClockStamp.long(Date(timeIntervalSince1970: reset))).font(.callout).foregroundStyle(.secondary)
-                        }.padding(.bottom, 6).accessibilityElement(children: .combine)
+                            Spacer(minLength: 6)
+                            VStack(alignment: .trailing, spacing: 4) {
+                                Text(durationText(p.remaining) + "后重置").font(.headline)
+                                Text(ClockStamp.long(Date(timeIntervalSince1970: reset))).font(.callout).foregroundStyle(.secondary)
+                            }.padding(.bottom, 6).accessibilityElement(children: .combine)
+                        }
                     }
                     RemainingScale(pace: p, colors: colors)
                     HStack {
@@ -646,6 +655,7 @@ struct Panel: View {
                     .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 35)
                     .background(colors.surface, in: RoundedRectangle(cornerRadius: 14))
                 otherWindows
+                savedResets
             }
             APICreditRow(store: apiCredits, now: model.now,
                          pro100MonthlyCNY: model.snapshot?.codexLimit.planType == "prolite" ? monthly : nil)
