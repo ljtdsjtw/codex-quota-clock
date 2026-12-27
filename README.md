@@ -1,12 +1,12 @@
 # Codex 额度时钟
 
-**v1.26.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.26.0/QuotaClock-1.26.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.26.0/QuotaClock-1.26.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.26.0)
+**v1.27.0 · macOS 14+**　[本机版下载](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.27.0/QuotaClock-1.27.0-arm64.zip) · [双架构安装包](https://github.com/ljtdsjtw/codex-quota-clock/releases/download/v1.27.0/QuotaClock-1.27.0-universal.zip) · [发布记录与校验值](https://github.com/ljtdsjtw/codex-quota-clock/releases/tag/v1.27.0)
 
 菜单栏显示本周还剩多少额度。五小时额度用尽时，双窗口模式会显示「周 78% · 5h ↻ 2时15分」。收到新周期的读数后，倒计时换回余额。
 
 <p><img src="docs/panel.png" width="418" alt="主面板中的周余额、时间进度与五小时窗口"> <img src="docs/budget.png" width="310" alt="预留 5% 后按每天剩余时长分配预算"></p>
 
-上图使用模拟读数。首次使用先在本机登录 Codex，再打开时钟，点击「刷新」。
+上图使用模拟读数。首次使用先在本机登录 Codex，再打开时钟，点击「刷新」。面板底部的「额度提醒」可以分别设置周额度和五小时额度。
 
 | 下载 | 适用设备 | 使用方法 |
 | --- | --- | --- |
@@ -14,6 +14,21 @@
 | 完整版 | Apple Silicon、Intel | 额外提供系统小组件和后台保护。按[安装说明](packaging/INSTALL.md)用自己的 Apple Development 证书签名。 |
 
 两个版本均未经 Apple 公证。也可以按下文步骤从源码构建。
+
+## 额度提醒
+
+从菜单栏打开额度面板，点底部的「额度提醒」。两项额度可以分别选「用尽时」或剩余 5%、10%、15%、20%、25%、30%、50% 时提醒。另一个开关控制用尽后的恢复提醒。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/alerts-dark.png">
+  <img width="336" src="docs/alerts.png" alt="周额度剩余 10%、五小时额度剩余 5% 时提醒，并在用尽后恢复时提醒">
+</picture>
+
+例如，周余额从 12% 降到 10%，五小时余额从 8% 降到 5%，同一次读数会把这两项合成一条通知。重复读数、重置时间变动和阈值附近的小幅波动不会反复提醒。低余额判断用原始百分比，显示的数字按界面精度取整。
+
+恢复提醒依据同一账户、同一套餐的有效读数。某项额度从 0 变为正数时才提醒，提前恢复也能识别。首次采样或切换账户后先记录起点。若缺少可核对的账户标记，或两次有效读数间隔超过对应窗口的时长，跳过这次比较。
+
+提醒默认关闭，首次开启时由 macOS 请求通知权限。应用运行期间，提醒沿用已有刷新间隔和前台或后台采样，随下一次有效读数触发。关闭主窗口后菜单栏仍可运行，退出应用会停止提醒。提醒设置独立于后台保护，修改提醒不改变采样间隔或中断会话。
 
 ## 查看额度
 
@@ -158,6 +173,15 @@ zsh tests/check-all.sh --package
 ```
 
 第一条用临时样本验证读取、历史、图表、预算、费用账本和保护判断，输出浅色和深色 PNG 到源码上一级目录。若本机安装了 CLI，同时核对其协议。第二条另在临时目录构建本机版和双架构安装包，验证签名、文件和架构。两条命令都不会运行安装器、请求真实账户或对正在运行的会话发信号。
+
+### 复核额度提醒
+
+```sh
+zsh tests/alert-replay.sh
+python3 -IB tests/alert_adapter.py
+```
+
+第一条用模拟时钟复测两个窗口、八档阈值、重复读数、账户切换、权限拒绝和提前恢复。第二条在临时目录编译同一份通知代码，用内存接收端检查 macOS 原生通知请求。两条命令都不申请系统权限或投递通知。完整离线测试另有前后台交接和浅深色预览。
 
 ### 复核菜单、预算和阈值
 

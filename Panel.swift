@@ -49,7 +49,11 @@ final class Model: ObservableObject {
     private var wakePending = false
     private var readingAfterWake = false
 
-    init(source: ClockServices = .live()) { self.source = source }
+    let alerts: QuotaAlerts
+    init(source: ClockServices = .live(), alerts: QuotaAlerts = QuotaAlerts()) {
+        self.source = source
+        self.alerts = alerts
+    }
     private let reads = DispatchQueue(label: "quota.sync", qos: .utility)
     private var powerSource: CFRunLoopSource?
     private var timer: Timer?
@@ -115,6 +119,7 @@ final class Model: ObservableObject {
     private func discardChangedLogin(_ mark: String?) -> Bool {
         guard let snapshot, snapshot.loginMark != mark else { return false }
         self.snapshot = nil
+        alerts.clearAccount()
         updated = nil
         history = WeekHistory()
         changes = []
@@ -142,6 +147,7 @@ final class Model: ObservableObject {
     }
 
     func start() {
+        alerts.refreshAccess()
         restoreLatest()
         powerSource = IOPSCreateLimitedPowerNotification({ context in
             guard let context else { return }
@@ -161,7 +167,10 @@ final class Model: ObservableObject {
         ) { [weak self] _ in self?.resumeSampling(waking: true) }
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.resumeSampling() }
+        ) { [weak self] _ in
+            self?.alerts.refreshAccess()
+            self?.resumeSampling()
+        }
         fetching = true
         reconcile(forceCheck: true, restart: true)
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
@@ -333,6 +342,9 @@ final class Model: ObservableObject {
                 if let sample, let history, sample.canRestore(login:mark, opened:opened),
                    sample.isNewer(than: updated, at: now) {
                     restore(sample, history: history)
+                    alerts.accept(owner:sample.owner,plan:sample.planType,
+                                  windows:[sample.week,sample.otherWindow].compactMap { $0 },
+                                  at:sample.synced,now:now)
                 }
                 background.receive(report: report, synced: updated, at: now)
                 problem = background.failure
@@ -399,6 +411,8 @@ final class Model: ObservableObject {
                     sharingProblem = publication.problem
                     history = publication.history
                     changes = publication.changes
+                    alerts.accept(owner:WeekHistory.key(value.accountId),plan:value.codexLimit.planType,
+                                  windows:value.windows,at:date,now:now)
                 }
             } catch {
                 let mark = source.login()?.mark
@@ -641,6 +655,8 @@ struct Panel: View {
             }
             HStack {
                 Toggle("在菜单栏显示额度", isOn: $showMenuBarQuota)
+                Spacer()
+                QuotaAlertButton(alerts:model.alerts)
                 Spacer()
                 Toggle("桌面实时金额卡", isOn: $showDesktopFee)
             }.toggleStyle(.switch).controlSize(.small)
