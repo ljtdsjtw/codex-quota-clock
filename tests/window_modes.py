@@ -1,0 +1,85 @@
+"""Exercise compiled menu and accessibility text across single, dual and changing quota windows."""
+from pathlib import Path
+import tempfile
+import os
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = r"""
+import Foundation
+
+struct Settings { let interval = 300 }
+struct Model {
+    var snapshot: Snapshot?
+    var now: Date
+    var updated: Date?
+    var problem: String?
+    var wakePending = false
+    var readingAfterWake = false
+    var settings = Settings()
+    // STALE_AND_STATUS
+}
+
+let reference = Date(timeIntervalSince1970: 1798729500)
+func sample(_ length: Int, _ used: Double, _ offset: Double) -> QuotaWindow {
+    QuotaWindow(usedPercent:used, windowDurationMins:length, resetsAt:reference.timeIntervalSince1970 + offset)
+}
+let week = sample(10080,22,46000), small = sample(300,95,600)
+let other = sample(60,40,120)
+let options: [(QuotaWindow?, String)] = [
+    (nil,"none"), (week,"week"), (small,"short"), (other,"other"),
+    (sample(10080,70,-2),"pastWeek"),(sample(300,10,-1),"pastShort"),
+    (sample(10080,101,500),"invalidWeek"),(sample(300,-1,500),"invalidShort")]
+var n = 0
+for (one, first) in options {
+    for (two, second) in options {
+        let pair = Limit(primary:one, secondary:two)
+        let names = [first,second]
+        let ambiguous = one != nil && two != nil && one?.windowDurationMins == two?.windowDurationMins && one != two
+        for route in 0...3 {
+            let backup = Limit(limitId:"other",primary:week, secondary:small)
+            let life: [String:Limit]? = route==1 ? ["codex":pair] : (route==2 ? ["other":pair] : (route==3 ? ["codex":backup] : nil))
+            let source = Snapshot(accountId:nil, rateLimits:route==1 ? backup : pair,rateLimitsByLimitId:life)
+            let item = try JSONDecoder().decode(Snapshot.self,from:JSONEncoder().encode(source))
+            for sec in [0,299,300,599,600,601,1799,1800,45999,46000] {
+                for state in 0...2 {
+                    let model = Model(snapshot:item, now:reference.addingTimeInterval(Double(sec)),updated:reference,
+                                      problem:state==1 ? "offline" : nil, wakePending:state==2)
+                    let allowed = !ambiguous && route < 2
+                    let stale = state==1 || sec>=1800 || (state==2 && sec>=300)
+                    let w = allowed && names.contains("week") && sec<46000
+                    let s = allowed && names.contains("short") && sec<600
+                    let budget = model.menuBudget(.budget,reserve:5)
+                    let both = MenuDisplay.both.text(week:model.visibleWeek,short:model.shortPace,stale:model.stale)
+                    let voice = model.menuAccessibility(.both)
+                    let want = w ? (s ? "周 78% · 5h 5%" : "周 78%") : s ? "5h 5%" : "额度"
+                    precondition(both == ((w || s) && stale ? "上次 " : "") + want)
+                    precondition(voice.contains("五小时")==s)
+                    precondition(voice.contains("78%")==w)
+                    precondition((budget != nil) == (w && !stale))
+                    if let budget { precondition(budget.units == 7300) }
+                    n += 1
+                }
+            }
+        }
+    }
+}
+print(n,"combinations: window order, named limits, expiration, failure, wake, voice and budget passed.")
+"""
+def main():
+    with tempfile.TemporaryDirectory() as temp:
+        wd=Path(temp)
+        def read(f):
+            return (ROOT / f"{f}.swift").read_text()
+        for f,marker in [("Shared",""),("Quota","struct QuotaError:"),("MenuDisplay","struct MenuReadout:"),
+                         ("WeeklyBudget","struct ReserveTiming")]:
+            text=read(f)
+            (wd/(f+".swift")).write_text(text[:text.index(marker)] if marker else text)
+        panel=read("Panel")
+        status=panel[panel.index("    var status: WeekStatus"):panel.index("    private var backgroundProvidesSamples")]
+        (wd/"main.swift").write_text(DRIVER.replace("    // STALE_AND_STATUS",status))
+        env=dict(os.environ,HOME=temp,CODEX_HOME=temp,SWIFT_MODULECACHE_PATH=str(wd/"cache"),CLANG_MODULE_CACHE_PATH=str(wd/"cache"))
+        subprocess.run(["xcrun","swiftc",*sorted(wd.glob("*.swift")),"-o","check"],cwd=wd,check=True,env=env)
+        subprocess.run([wd/"check"],cwd=wd,check=True,env=env)
+if __name__=="__main__":
+    main()

@@ -184,6 +184,21 @@ class TestGuard(unittest.TestCase):
         self.assertTrue(guard.chat_process(["codex", "-c", "a=b", "app-server", "--mcp-launch-cwd",
                                             "tool", "/project", "/launch"]))
 
+    def test_excludes_owned_stdio_connection_in_a_renamed_app(self):
+        clock = "/Applications/My Clock.app/Contents/MacOS/QuotaClock"
+        codex = "/opt/homebrew/bin/codex"
+        table = {
+            10: {"pid": 10, "parent": 1, "path": clock, "started": "now"},
+            11: {"pid": 11, "parent": 10, "path": codex, "started": "now"},
+            12: {"pid": 12, "parent": 1, "path": codex, "started": "now"},
+        }
+        with mock.patch.object(guard, "processes", return_value=table), \
+                mock.patch.object(guard, "codex_binaries", return_value=[Path(codex).resolve()]), \
+                mock.patch.object(guard, "process_args", return_value=[codex, "app-server"]) as args:
+            targets = guard.snapshot_targets(None, sampler_path=clock)
+        self.assertEqual([t["pid"] for t in targets], [12])
+        args.assert_called_once_with(12)
+
 
 if __name__ == "__main__":
     unittest.main()

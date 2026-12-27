@@ -1,7 +1,16 @@
 #!/bin/zsh
 set -eu
 release=false
-if [[ "${1:-}" == "--release" ]]; then
+standalone=false
+if [[ "${1:-}" == "--local" ]]; then
+    [[ $# == 2 && "$2" == *.app ]] || { print -u2 '用法：./build.sh --local 输出路径.app'; exit 1; }
+    standalone=true
+    destination="${2:a}"
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        print -u2 '请选择尚未使用的 .app 路径。'
+        exit 1
+    fi
+elif [[ "${1:-}" == "--release" ]]; then
     [[ $# == 2 && "$2" == *.zip ]] || { print -u2 '用法：./build.sh --release 输出文件.zip'; exit 1; }
     release=true
     output="${2:a}"
@@ -16,17 +25,23 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 kit="$stage/CodexQuotaClock"
 mkdir -p "$kit/bin" "$kit/guard"
-cp -p packaging/install.command "$kit/"
+cp -p packaging/install.command packaging/version.txt "$kit/"
 cp guard/quota_guard.py "$kit/guard/"
+cp token_history.py "$kit/"
+xcrun swift packaging/MakeIcon.swift "$kit/AppIcon.icns"
 
 compile() {
     local out="$2" triple="${1}-apple-macos14.0"
     mkdir -p "$out"
-    xcrun swiftc -O -target "$triple" -parse-as-library App.swift Panel.swift ProtectionPanel.swift \
-        Protection.swift Quota.swift Shared.swift Ticker.swift History.swift LiveFee.swift ImpactAmount.swift \
+    local -a flags=()
+    if [[ "$standalone" == true ]]; then flags=(-D LOCAL_BUILD); fi
+    xcrun swiftc -O -target "$triple" "${flags[@]}" -parse-as-library App.swift Panel.swift MenuDisplay.swift ProtectionPanel.swift \
+        Protection.swift ServiceCommand.swift RefreshPolicy.swift Quota.swift QuotaReport.swift Shared.swift QuotaSummary.swift Ticker.swift History.swift WeekInspector.swift WeekRange.swift WeekRangePanel.swift ReadingCSV.swift WeeklyBudget.swift LiveFee.swift ImpactAmount.swift \
+        APICreditLedger.swift APICreditSync.swift APICreditPanel.swift TokenHistory.swift TokenHistoryPanel.swift TokenConsumptionCurve.swift \
         -o "$out/QuotaClock"
+    if [[ "$standalone" == true ]]; then return; fi
     xcrun swiftc -O -target "$triple" -parse-as-library -application-extension -Xlinker -e \
-        -Xlinker _NSExtensionMain Widget.swift Shared.swift Ticker.swift -o "$out/QuotaWidget"
+        -Xlinker _NSExtensionMain Widget.swift Shared.swift QuotaSummary.swift Ticker.swift APICreditLedger.swift APICreditWidget.swift -o "$out/QuotaWidget"
 }
 
 if [[ "$release" == true ]]; then
@@ -42,5 +57,9 @@ if [[ "$release" == true ]]; then
     ditto -c -k --norsrc --noextattr --noacl --keepParent "$kit" "$output"
 else
     compile "$(uname -m)" "$kit/bin"
-    "$kit/install.command" "$destination"
+    if [[ "$standalone" == true ]]; then
+        /usr/bin/python3 -I -B packaging/make-local.py "$kit/bin/QuotaClock" "$destination"
+    else
+        "$kit/install.command" "$destination"
+    fi
 fi

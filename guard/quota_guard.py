@@ -79,11 +79,9 @@ class AppSampler:
             if not line:
                 raise RuntimeError("额度时钟的读取进程已退出")
             reply = json.loads(line)
-            if "error" in reply:
+            if isinstance(reply, dict) and "error" in reply:
                 raise RuntimeError(reply["error"])
-            now = time.time()
-            if not 0 <= now - reply["checkedAt"] < 30:
-                raise ValueError("本次读数已过期")
+            fresh_result(reply, time.time())
             return reply
         finally:
             signal.alarm(0)
@@ -102,23 +100,54 @@ class AppSampler:
 
 
 def weekly_quota(result, now):
+    if not isinstance(result, dict):
+        raise ValueError("额度数据格式异常")
     buckets = result.get("rateLimitsByLimitId")
-    bucket = (buckets or {}).get("codex") or result.get("rateLimits") or {}
-    if bucket.get("limitId") not in (None, "codex"):
+    if buckets is not None and not isinstance(buckets, dict):
+        raise ValueError("额度分组格式异常")
+    if buckets and "codex" in buckets:
+        bucket = buckets["codex"]
+    else:
+        bucket = result.get("rateLimits")
+        if buckets and (not isinstance(bucket, dict) or bucket.get("limitId") != "codex"):
+            raise ValueError("缺少 Codex 额度")
+    if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, "codex"):
         raise ValueError("额度数据属于其他产品")
+    readings = set()
     for name in ("primary", "secondary"):
-        window = bucket.get(name) or {}
+        window = bucket.get(name)
+        if window is None:
+            continue
+        if not isinstance(window, dict):
+            raise ValueError("额度窗口格式异常")
         if window.get("windowDurationMins") != 7 * 24 * 60:
             continue
         used, reset = window.get("usedPercent"), window.get("resetsAt")
         if (type(used) not in (int, float) or not 0 <= used <= 100
-                or type(reset) is not int or reset <= now):
+                or type(reset) is not int or not now < reset <= now + 7 * 86400 + 300):
             raise ValueError("周额度数据无效或已过期")
-        account = result.get("accountId")
-        if not isinstance(account, str) or not account:
-            raise ValueError("周额度缺少账户标识")
-        return hashlib.sha256(account.encode()).hexdigest(), 100 - used, reset
-    raise ValueError("服务端暂未提供 Codex 周额度")
+        readings.add((used, reset))
+    if not readings:
+        raise ValueError("服务端暂未提供 Codex 周额度")
+    if len(readings) != 1:
+        raise ValueError("周额度读数冲突")
+    account = result.get("accountId")
+    if not isinstance(account, str) or not account.strip():
+        raise ValueError("周额度缺少账户标识")
+    used, reset = readings.pop()
+    return hashlib.sha256(account.encode()).hexdigest(), 100 - used, reset
+
+
+def fresh_result(reply, now):
+    if not isinstance(reply, dict):
+        raise ValueError("读取进程返回格式异常")
+    checked = reply.get("checkedAt")
+    if type(checked) not in (int, float) or not 0 <= now - checked < 30:
+        raise ValueError("本次读数已过期")
+    # Time may have passed while waiting for the action lock. A weekly
+    # boundary crossed during that wait invalidates the original reading.
+    weekly_quota(reply.get("result"), now)
+    return reply["result"]
 
 
 # Darwin's KERN_PROCARGS2 preserves argument boundaries, including prompts with spaces.
@@ -220,15 +249,16 @@ def is_codex_binary(path, known):
     return npm or editor
 
 
-def snapshot_targets(excluded_pid):
+def snapshot_targets(excluded_pid, *, sampler_path=None):
     known = {str(path) for path in codex_binaries()}
+    clock = os.path.realpath(sampler_path) if sampler_path else None
     targets = []
     table = processes()
     for pid, record in table.items():
         if pid == excluded_pid or not is_codex_binary(record["path"], known):
             continue
         parent_path = table.get(record["parent"], {}).get("path", "")
-        if "/Codex 额度时钟.app/Contents/" in parent_path:
+        if "/Codex 额度时钟.app/Contents/" in parent_path or (clock and parent_path and os.path.realpath(parent_path) == clock):
             continue
         try:
             args = process_args(pid)
@@ -307,8 +337,9 @@ def settings():
         data = json.loads(SETTINGS.read_text())
     except FileNotFoundError:
         return {"enabled": False, "threshold": THRESHOLD, "interval": INTERVAL}
-    if (type(data.get("enabled")) is not bool or type(data.get("threshold")) is not int
-            or not 1 <= data["threshold"] <= 100 or data.get("interval") not in INTERVALS):
+    if (not isinstance(data, dict) or type(data.get("enabled")) is not bool
+            or type(data.get("threshold")) is not int or type(data.get("interval")) is not int
+            or not 1 <= data["threshold"] <= 100 or data["interval"] not in INTERVALS):
         raise ValueError("额度保护设置无效")
     return data
 
@@ -318,9 +349,17 @@ def write_settings(data):
 
 
 @contextlib.contextmanager
-def locked(name):
+def locked(name, timeout=6):
     with (ROOT / name).open("a") as file:
-        fcntl.flock(file, fcntl.LOCK_EX)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("后台设置正忙")
+                time.sleep(0.05)
         yield
 
 
@@ -343,12 +382,13 @@ def run_watch(sampler_path):
                         policy = settings()
                         if not policy["enabled"]:
                             return
+                        result = fresh_result(sample, time.time())
                         state["display_error"] = sample.get("displayError")
-                        observe(state, sample["result"], sample["checkedAt"],
-                                lambda: snapshot_targets(None), stop_targets, save_state,
+                        observe(state, result, sample["checkedAt"],
+                                lambda: snapshot_targets(None, sampler_path=sampler_path), stop_targets, save_state,
                                 threshold=policy["threshold"])
                 except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as e:
-                    state.update(error=str(e), last_error_at=int(time.time()))
+                    state.update(error=str(e), last_error_at=time.time())
                     save_state(state)
                     if sampler is not None:
                         sampler.close()
@@ -360,14 +400,23 @@ def run_watch(sampler_path):
                 sampler.close()
 
 
+def control(*args, check=True):
+    return subprocess.run([CTL, *args], check=check, timeout=3,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def loaded():
-    return subprocess.run([CTL, "print", TARGET], capture_output=True).returncode == 0
+    result = control("print", TARGET, check=False)
+    if result.returncode not in (0, 113):
+        raise RuntimeError("无法确认后台状态")
+    return result.returncode == 0
 
 
 def unload():
     if loaded():
-        subprocess.run([CTL, "bootout", TARGET], check=True)
-        for _ in range(50):
+        control("bootout", TARGET)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
             if not loaded():
                 return
             time.sleep(0.1)
@@ -375,7 +424,7 @@ def unload():
 
 
 def signal_refresh():
-    subprocess.run([CTL, "kill", "SIGUSR1", TARGET], check=True)
+    control("kill", "SIGUSR1", TARGET)
 
 
 def agent_plist(sampler_path):
@@ -387,13 +436,25 @@ def agent_plist(sampler_path):
     })
 
 
-def configure(policy, sampler_path):
+class SettingsChanged(RuntimeError):
+    pass
+
+
+def policy_key(data):
+    return ",".join(("on" if data["enabled"] else "off", str(data["threshold"]), str(data["interval"])))
+
+
+def configure(policy, sampler_path, expected=None):
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     with locked("control.lock"):
+        # Compare while holding the same lock as the write. Another open copy
+        # may have updated the threshold while this settings sheet was open.
+        if expected is not None and policy_key(settings()) != expected:
+            raise SettingsChanged("设置已变化，请重新打开")
         if not policy["enabled"]:
             with locked("action.lock"):
                 write_settings(policy)
-            subprocess.run([CTL, "disable", TARGET], check=True)
+            control("disable", TARGET)
             unload()
             # When migrating an installed agent, keep its on-disk command in sync
             # without registering a new login item on a display-only installation.
@@ -423,12 +484,12 @@ def configure(policy, sampler_path):
             atomic_write(PLIST, plist_bytes)
             with locked("action.lock"):
                 write_settings(policy)
-            subprocess.run([CTL, "enable", TARGET], check=True)
-            subprocess.run([CTL, "bootstrap", DOMAIN, str(PLIST)], check=True)
+            control("enable", TARGET)
+            control("bootstrap", DOMAIN, str(PLIST))
         except (OSError, RuntimeError, subprocess.SubprocessError):
             with locked("action.lock"):
                 write_settings({**policy, "enabled": False})
-            subprocess.run([CTL, "disable", TARGET], capture_output=True)
+            control("disable", TARGET, check=False)
             unload()
             raise
 
@@ -448,6 +509,7 @@ def main():
     parser.add_argument("--threshold", type=int, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--interval", type=int, choices=INTERVALS)
     parser.add_argument("--sampler", type=Path)
+    parser.add_argument("--if-config", help="Apply only when current settings match on|off,threshold,interval")
     args = parser.parse_args()
     if args.command == "watch":
         if not args.sampler:
@@ -460,7 +522,7 @@ def main():
         if None in (args.enabled, args.threshold, args.interval):
             parser.error("configure requires --enabled, --threshold and --interval")
         configure({"enabled": args.enabled == "on", "threshold": args.threshold,
-                   "interval": args.interval}, args.sampler)
+                   "interval": args.interval}, args.sampler, args.if_config)
     elif args.command == "disable":
         configure({**settings(), "enabled": False}, None)
     elif args.command == "refresh":
@@ -472,5 +534,14 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+    except SettingsChanged as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(34)
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(35)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(36)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

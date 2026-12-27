@@ -31,14 +31,15 @@ struct FeeClock: Codable, Hashable {
         return result > date ? result : nil
     }
     func digits(at date: Date) -> String {
-        String(format: "¥%.4f", value(at: date))
+        Cost.grouped(String(format: "¥%.4f", value(at: date)))
     }
 }
 
 extension QuotaWindow {
     func feeClock(monthly: Double) -> FeeClock? {
-        guard let reset = resetsAt, let minutes = windowDurationMins, minutes > 0 else { return nil }
+        guard (0...1_000_000).contains(monthly), let reset = resetsAt, reset.isFinite, reset > 0,
+              windowDurationMins == 10_080 else { return nil }
         let end = Date(timeIntervalSince1970: reset)
-        return FeeClock(start: end.addingTimeInterval(-Double(minutes) * 60), end: end, total: Cost.weekly(monthly))
+        return FeeClock(start: end.addingTimeInterval(-604_800), end: end, total: Cost.weekly(monthly))
     }
 }

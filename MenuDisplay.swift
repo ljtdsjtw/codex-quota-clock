@@ -1,0 +1,184 @@
+import SwiftUI
+
+enum MenuDisplay: String, CaseIterable {
+    case standard, compact, time, both, pace, budget
+
+    var title: String {
+        switch self {
+        case .standard: return "图标和周余额"
+        case .compact: return "仅周余额"
+        case .time: return "周余额和倒计时"
+        case .pace: return "周余额和进度差（pp 为百分点）"
+        case .both: return "周余额和 5 小时余额"
+        case .budget: return "周预算（扣除预留）"
+        }
+    }
+
+    static func countdown(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds > 0, seconds <= 604800 else { return "—" }
+        if seconds < 60 { return "<1分" }
+        let minutes = Int(seconds / 60)
+        if minutes >= 24 * 60 {
+            let hours = minutes / 60
+            return "\(hours / 24)天" + (hours % 24 == 0 ? "" : "\(hours % 24)时")
+        }
+        return minutes >= 60 ? "\(minutes / 60)时" + (minutes % 60 == 0 ? "" : "\(minutes % 60)分")
+                             : "\(minutes)分"
+    }
+
+    func text(week: Pace?, short: Pace?, stale: Bool, budget: WeeklyBudget.Remainder? = nil) -> String {
+        let last = stale ? "上次 " : ""
+        guard let week else {
+            if self == .both, let short { return last + "5h " + pct(short.quotaLeft) }
+            return "额度"
+        }
+        let balance = pct(week.quotaLeft)
+        switch self {
+        case .standard: return (stale ? "上次余 " : "余 ") + balance
+        case .compact: return last + balance
+        case .time: return last + balance + " · " + Self.countdown(week.remaining)
+        case .budget:
+            if stale { return "上次余 " + balance }
+            guard let budget else { return "余 " + balance }
+            return "周预算 " + budget.text
+        case .pace:
+            guard !stale else { return last + balance }
+            // Match Pace.comparison at the same tenth of a percentage point.
+            let points = (abs(week.reserve) * 1000).rounded() / 10
+            guard points != 0 else { return balance + " 持平" }
+            let amount = points.formatted(.number.precision(.fractionLength(0...1)))
+            return balance + (week.reserve > 0 ? " 多" : " 少") + amount + "pp"
+        case .both:
+            guard let short else { return last + "周 " + balance }
+            return last + "周 " + balance + " · 5h " + pct(short.quotaLeft)
+        }
+    }
+}
+
+extension Model {
+    var visibleWeek: Pace? {
+        guard status == .available || status == .outdated else { return nil }
+        return snapshot?.week?.progress(at: now)
+    }
+
+    var shortPace: Pace? {
+        guard let updated, updated <= now, let window = snapshot?.windows.first(where: { $0.windowDurationMins == 300 }),
+              window.progress(at: updated) != nil else { return nil }
+        return window.progress(at: now)
+    }
+
+    func menuBudget(_ display: MenuDisplay, reserve: Int) -> WeeklyBudget.Remainder? {
+        // Use the original percentage. A round trip through Pace.used can
+        // turn an exact hundredth into a value just above the boundary.
+        guard display == .budget, !stale, status == .available, let week = snapshot?.week else { return nil }
+        return WeeklyBudget.Remainder(used:week.usedPercent, reserve:reserve)
+    }
+
+    func menuAccessibility(_ display: MenuDisplay, budget: WeeklyBudget.Remainder? = nil) -> String {
+        var phrases = [String]()
+        if let week = visibleWeek {
+            phrases.append(menuSummary(using:display == .budget && !stale ? budget : nil))
+            if display == .pace && !stale { phrases.append(week.comparison) }
+            if display == .budget, !stale, let budget { phrases.append(budget.menuDetail) }
+            if display == .time { phrases.append(durationText(week.remaining) + "后重置") }
+        }
+        if display == .both, let short = shortPace {
+            phrases.append((stale ? "五小时上次剩余 " : "五小时剩余 ") +
+                           pct(short.quotaLeft) + "，" + durationText(short.remaining) + "后重置")
+        }
+        if phrases.isEmpty { return status.title }
+        return phrases.joined(separator: "。")
+            .replacingOccurrences(of: "<", with: "小于")
+            .replacingOccurrences(of: ">", with: "大于")
+    }
+
+    var menuSummary: String { menuSummary(using:nil) }
+
+    func menuSummary(using budget: WeeklyBudget.Remainder?) -> String {
+        guard let p = visibleWeek, let reset = snapshot?.week?.resetsAt else { return status.title }
+        let date = Date(timeIntervalSince1970: reset)
+        let stamp = ClockStamp.short(date)
+        let balance = budget?.balanceText ?? pct(p.quotaLeft)
+        return (stale ? "上次剩余 " : "本周剩余 ") + balance + "  ·  " + stamp + " 重置"
+    }
+}
+
+extension WeeklyBudget.Remainder {
+    var menuDetail: String { "预留目标 \(reserve)%  ·  本周可分配 " + text }
+}
+
+struct MenuReadout: View {
+    @ObservedObject var model: Model
+    let display: MenuDisplay
+    @AppStorage("weeklyBudgetReserve") private var reserve = 5
+    var body: some View {
+        let budget = model.menuBudget(display, reserve:reserve)
+        if display == .standard { Image(systemName: "gauge.with.dots.needle.67percent").accessibilityHidden(true) }
+        Text(display.text(week: model.visibleWeek, short: model.shortPace, stale: model.stale, budget:budget))
+            .monospacedDigit().accessibilityLabel(model.menuAccessibility(display,budget:budget))
+    }
+}
+
+private struct PanelHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+// A single scroll view preserves the panel and open sheets as data arrives.
+// Only scroll when the content exceeds the usable height on this display.
+struct ClockViewport<Content: View>: View {
+    var heightLimit: CGFloat?
+    @ViewBuilder let content: () -> Content
+    @State private var contentHeight: CGFloat = 0
+    @State private var screenHeight = NSScreen.main?.visibleFrame.height ?? 800
+
+    static func height(measured: CGFloat, available: CGFloat) -> CGFloat {
+        let cap = max(120, floor(available) - 36)
+        return min(cap, measured > 0 ? ceil(measured) : 620)
+    }
+
+    var body: some View {
+        let visibleHeight = Self.height(measured: contentHeight, available: heightLimit ?? screenHeight)
+        ScrollView(.vertical) {
+            content().fixedSize(horizontal: false, vertical: true)
+                .background(GeometryReader { size in
+                    Color.clear.preference(key: PanelHeightKey.self, value: size.size.height)
+                })
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: 485, height: visibleHeight)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onPreferenceChange(PanelHeightKey.self) { height in
+            if height > 0, height != contentHeight { contentHeight = height }
+        }
+        .background(VisibleScreenHeight(value: $screenHeight))
+    }
+}
+
+private struct VisibleScreenHeight: NSViewRepresentable {
+    @Binding var value: CGFloat
+
+    final class Probe: NSView {
+        var publish: ((CGFloat) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+            center.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            guard let window else { return }
+            center.addObserver(self, selector: #selector(update), name: NSWindow.didChangeScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(update), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            update(nil)
+        }
+
+        @objc private func update(_ notification: Notification?) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let screen = self.window?.screen else { return }
+                self.publish?(screen.visibleFrame.height)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.publish = { value = $0 } }
+}

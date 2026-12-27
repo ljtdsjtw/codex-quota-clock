@@ -3,6 +3,13 @@ import IOKit.ps
 import Combine
 import WidgetKit
 
+private final class SampleEpoch {
+    private let lock = NSLock()
+    private var active = true
+    var isCurrent: Bool { lock.withLock { active } }
+    func cancel() { lock.withLock { active = false } }
+}
+
 final class Model: ObservableObject {
     @Published var snapshot: Snapshot?
     @Published var updated: Date?
@@ -10,27 +17,61 @@ final class Model: ObservableObject {
     @Published var problem: String?
     @Published var now = Date()
     @Published var sharingProblem: String?
-    @Published var history = WeekHistory.load()
+    @Published var history = WeekHistory()
+    @Published var changes = [QuotaChange]()
     @Published var onAC = Power.onAC
     @Published private(set) var settings = GuardSettings()
     @Published private(set) var serviceLoaded = false
     @Published private(set) var legacyService = false
     @Published private(set) var report: GuardReport?
     @Published private(set) var applying = false
-    @Published var settingsProblem: String?
-    private let reader = Reader()
+    @Published var settingsProblem: SettingsFailure?
+    @Published private(set) var serviceProblem: String?
+    let tokenStore = TokenHistoryStore()
+    lazy var readingExport = ReadingExport(destination:ReadingDestination(stamp:source.login,verifyAccount:source.verifyAccount),
+                                           loginMark:{ [weak self] in self?.snapshot?.loginMark }) {
+        [weak self] date in self?.exportableWeek(at:date)
+    }
+    private let source: ClockServices
+    private let opened = Date()
+    private var wakeObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
+    private var lastAttempt: Date?
+    private var retry = ForegroundRetry()
+    private var lastFailure: ReadFailure?
+    var issueBadge: String? {
+        guard let lastFailure, lastFailure.temporary, visibleWeek != nil,
+              !fetching, problem == lastFailure.errorDescription else { return nil }
+        return lastFailure.errorDescription
+    }
+    @Published private(set) var retryAt: Date?
+    private var reconcilingResume = false
+    private var wakePending = false
+    private var readingAfterWake = false
+
+    init(source: ClockServices = .live()) { self.source = source }
     private let reads = DispatchQueue(label: "quota.sync", qos: .utility)
     private var powerSource: CFRunLoopSource?
     private var timer: Timer?
     private var pollTimer: Timer?
     private var observer: NSObjectProtocol?
-    private var generation = 0
-    private var requestTime: Date?
+    private let files = DispatchQueue(label: "quota.storage", qos: .utility)
+    private let services = DispatchQueue(label: "quota.service", qos: .utility)
+    private let archive = QuotaArchive()
+    private var generation = SampleEpoch()
+    private var background = BackgroundSync()
     private var lastServiceCheck = Date.distantPast
-    var stale: Bool { updated.map { now.timeIntervalSince($0) >= staleAfter } ?? false }
+    var status: WeekStatus { WeekStatus(week: snapshot?.week, synced: updated, at: now) }
+    var stale: Bool {
+        if problem != nil { return true }
+        guard let updated else { return false }
+        let age = now.timeIntervalSince(updated)
+        return age >= staleAfter || ((readingAfterWake || wakePending) && age >= Double(settings.interval))
+    }
     private var backgroundProvidesSamples: Bool { settings.enabled && serviceLoaded && !legacyService }
 
     var protectionStatus: String {
+        if let serviceProblem { return serviceProblem }
         if legacyService { return "旧版后台正在运行" }
         if !settings.enabled { return "已关闭" }
         guard serviceLoaded else { return "后台未运行" }
@@ -45,138 +86,364 @@ final class Model: ObservableObject {
         }
     }
 
-    private func restore(_ cached: WidgetData) {
+    private func restore(_ cached: WidgetData, history: WeekHistory) {
         snapshot = Snapshot(accountId: nil, rateLimits: Limit(planType: cached.planType,
-                            primary: cached.week, secondary: cached.otherWindow), rateLimitsByLimitId: nil)
+                            primary: cached.week, secondary: cached.otherWindow), rateLimitsByLimitId: nil,
+                            loginMark:cached.loginMark)
         updated = cached.synced
-        history = WeekHistory.load()
+        self.history = history
+        changes = cached.owner == nil ? [] : (cached.changes ?? [])
+    }
+
+    private func restoreLatest() {
+        files.async { [weak self, source, opened] in
+            guard let cached = WidgetData.load(), cached.synced <= Date(),
+                  cached.canRestore(login:source.login()?.mark, opened:opened) else { return }
+            let history = QuotaArchive.restoredHistory(cached)
+            guard cached.loginMark == source.login()?.mark else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, cached.isNewer(than: updated, at: Date()) else { return }
+                now = Date()
+                restore(cached, history: history)
+            }
+        }
+    }
+
+    // A successful sample can outlive the file revision used to obtain it.
+    // Do not display the previous login's data during a failed handover.
+    @discardableResult
+    private func discardChangedLogin(_ mark: String?) -> Bool {
+        guard let snapshot, snapshot.loginMark != mark else { return false }
+        self.snapshot = nil
+        updated = nil
+        history = WeekHistory()
+        changes = []
+        report = nil
+        sharingProblem = nil
+        tokenStore.leaveAccount()
+        return true
+    }
+
+    private var checkingLogin = false
+    private func inspectForegroundLogin() {
+        guard let sample = snapshot, !backgroundProvidesSamples, !checkingLogin else { return }
+        checkingLogin = true
+        let current = generation
+        files.async { [weak self, source] in
+            let mark = source.login()?.mark
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                checkingLogin = false
+                guard generation === current, snapshot?.loginMark == sample.loginMark,
+                      discardChangedLogin(mark), !applying, !fetching else { return }
+                requestSample()
+            }
+        }
     }
 
     func start() {
-        if let cached = WidgetData.load() { restore(cached) }
+        restoreLatest()
         powerSource = IOPSCreateLimitedPowerNotification({ context in
             guard let context else { return }
             let model = Unmanaged<Model>.fromOpaque(context).takeUnretainedValue()
             model.onAC = Power.onAC
+            #if !LOCAL_BUILD
             WidgetCenter.shared.reloadTimelines(ofKind: widgetKind)
+            #endif
         }, Unmanaged.passUnretained(self).toOpaque())?.takeRetainedValue()
         if let powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .commonModes) }
         observer = DistributedNotificationCenter.default().addObserver(forName: QuotaArchive.notification,
                               object: Bundle.main.bundleIdentifier, queue: .main) { [weak self] _ in
             self?.readBackgroundSample()
         }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.resumeSampling(waking: true) }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.resumeSampling() }
+        fetching = true
         reconcile(forceCheck: true, restart: true)
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             guard let self else { return }
             now = Date()
             guard !applying else { return }
             reconcile()
+            inspectForegroundLogin()
             readBackgroundSample()
         }
+        timer?.tolerance = 1
     }
 
     deinit {
+        generation.cancel()
+        reads.async { [source] in source.close() }
         if let powerSource { CFRunLoopSourceInvalidate(powerSource) }
         if let observer { DistributedNotificationCenter.default().removeObserver(observer) }
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
         timer?.invalidate()
         pollTimer?.invalidate()
     }
 
-    func reconcile(forceCheck: Bool = false, restart: Bool = false) {
-        let disk = Protection.settings()
+    func resumeSampling(waking: Bool = false) {
+        now = source.date()
+        guard !applying else { return }
+        inspectForegroundLogin()
+        if waking && !backgroundProvidesSamples {
+            if fetching { readingAfterWake = true }
+            else { wakePending = true }
+        }
+        guard !reconcilingResume else { return }
+        // Finder, a menu click and a focus change can activate the app in
+        // quick succession. Do not ask launchd for the same state each time.
+        if !waking, (0..<15).contains(now.timeIntervalSince(lastServiceCheck)) {
+            resumeIfNeeded()
+            return
+        }
+        reconcilingResume = true
+        reconcile(forceCheck: true, resume: true)
+    }
+
+    private func resumeIfNeeded() {
+        let waking = wakePending
+        wakePending = false
+        if backgroundProvidesSamples {
+            readBackgroundSample()
+        } else if fetching {
+            if waking { readingAfterWake = true }
+        } else if RefreshPolicy.needsSample(at: source.date(), updated: updated, lastAttempt: lastAttempt,
+                    interval: settings.interval, reset: RefreshPolicy.earliestReset(in: snapshot, at: updated),
+                    retry: retry) {
+            readingAfterWake = waking
+            requestSample()
+        }
+    }
+
+    private func scheduleRead(after start: Date, wakeRetry: Bool = false) {
+        readingAfterWake = false
+        guard !backgroundProvidesSamples, !applying else { return }
+        pollTimer?.invalidate()
+        let time = RefreshPolicy.next(after: start, finished: source.date(), interval: settings.interval,
+                                     reset: RefreshPolicy.earliestReset(in: snapshot, at: start),
+                                     retry: retry, afterWake: wakeRetry)
+        retryAt = retry.failedAt == nil ? nil : time
+        let pending = Timer(fire: time, interval: 0, repeats: false) { [weak self] _ in self?.requestSample() }
+        pending.tolerance = 1
+        pollTimer = pending
+        RunLoop.main.add(pending, forMode: .common)
+    }
+
+    private func resetSampling() {
+        lastAttempt = nil
+        lastFailure = nil
+        retryAt = nil
+        retry = ForegroundRetry()
+        pollTimer?.invalidate()
+        pollTimer = nil
+        reconcilingResume = false
+        readingAfterWake = false
+        wakePending = false
+    }
+
+    #if OFFLINE_PREVIEW
+    var resumeQueued: Bool { reconcilingResume }
+    func inspectTestLogin() { inspectForegroundLogin() }
+    var loginCheckPending: Bool { checkingLogin }
+    func restoreTestCache(_ done: @escaping () -> Void) {
+        restoreLatest()
+        files.async { DispatchQueue.main.async { done() } }
+    }
+    var timerDue: Date? { pollTimer?.isValid == true ? pollTimer?.fireDate : nil }
+    func runScheduledRead() {
+        if let timerDue, source.date() >= timerDue { pollTimer?.fire() }
+    }
+    #endif
+
+    func reconcile(forceCheck: Bool = false, restart: Bool = false, resume: Bool = false) {
+        guard !applying else { return }
+        let oldPolicy = settings, loadedBefore = serviceLoaded
+        let elapsed = source.date().timeIntervalSince(lastServiceCheck)
+        let shouldInspect = forceCheck || (serviceProblem != nil && (elapsed >= 15 || elapsed < 0)) ||
+            ((settings.enabled || serviceLoaded) && (elapsed >= 60 || elapsed < 0))
+        let current = generation
+        services.async { [weak self, source] in
+            guard current.isCurrent else { return }
+            let policy = Result { try source.settings() }
+            let disk = (try? policy.get()) ?? nil
+            let inspect = shouldInspect || (disk ?? GuardSettings()) != oldPolicy
+            let loaded = inspect ? (try? source.isLoaded()) : loadedBefore
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation === current, !applying else { return }
+                if resume { reconcilingResume = false }
+                if inspect { lastServiceCheck = source.date() }
+                switch policy {
+                case .failure:
+                    serviceProblem = "设置不可读"
+                    if restart { configure(oldPolicy, loaded: loadedBefore, restart: true) }
+                case .success:
+                    if inspect { serviceProblem = loaded == nil ? "后台状态未知" : nil }
+                    configure(disk, loaded: loaded ?? loadedBefore, restart: restart)
+                }
+                if resume, self.generation === current { resumeIfNeeded() }
+            }
+        }
+    }
+
+    private func configure(_ disk: GuardSettings?, loaded: Bool, restart: Bool) {
         var policy = disk ?? GuardSettings()
-        let shouldInspect = forceCheck || policy != settings ||
-            ((settings.enabled || serviceLoaded) && Date().timeIntervalSince(lastServiceCheck) >= 60)
-        let loaded = shouldInspect ? Protection.isLoaded() : serviceLoaded
-        if shouldInspect { lastServiceCheck = Date() }
         let legacy = loaded && disk?.enabled != true
         if legacy { policy.enabled = true }
         guard restart || policy != settings || loaded != serviceLoaded || legacy != legacyService else { return }
         settings = policy
         serviceLoaded = loaded
         legacyService = legacy
-        generation += 1
+        generation.cancel()
+        generation = SampleEpoch()
         fetching = false
-        requestTime = nil
-        pollTimer?.invalidate()
-        report = settings.enabled ? Protection.report() : nil
+        background = BackgroundSync()
+        resetSampling()
+        report = nil
         if backgroundProvidesSamples {
-            reads.async { [reader] in reader.close() }
+            reads.async { [source] in source.close() }
             readBackgroundSample()
         } else {
-            refresh()
-            pollTimer = Timer.scheduledTimer(withTimeInterval: Double(policy.interval), repeats: true) { [weak self] _ in
-                self?.refresh()
-            }
+            requestSample()
         }
     }
 
     private func readBackgroundSample() {
         guard backgroundProvidesSamples else { return }
-        now = Date()
-        report = Protection.report()
-        if let cached = WidgetData.load(), cached.fromGuard == true, cached.synced != updated {
-            restore(cached)
-        }
-        problem = report?.error
-        sharingProblem = report?.display_error
-        if let requestTime {
-            let arrived = (updated ?? .distantPast) >= requestTime
-            if arrived || problem != nil || now.timeIntervalSince(requestTime) > 40 {
-                if !arrived && problem == nil { problem = "后台尚未返回新的读数。" }
-                fetching = false
-                self.requestTime = nil
+        let current = generation, since = updated
+        files.async { [weak self, source, opened] in
+            guard current.isCurrent else { return }
+            let serviceReport = source.report()
+            let sample = WidgetData.load().flatMap { data in
+                data.fromGuard == true && data.isNewer(than: since, at: Date()) ? data : nil
+            }
+            let history = sample.flatMap { data in
+                data.canRestore(login:source.login()?.mark, opened:opened) ? QuotaArchive.restoredHistory(data) : nil
+            }
+            let mark = source.login()?.mark
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation === current else { return }
+                now = Date()
+                if updated == since { discardChangedLogin(mark) }
+                report = serviceReport
+                if let sample, let history, sample.canRestore(login:mark, opened:opened),
+                   sample.isNewer(than: updated, at: now) {
+                    restore(sample, history: history)
+                }
+                background.receive(report: report, synced: updated, at: now)
+                problem = background.failure
+                sharingProblem = report?.display_error
+                fetching = background.requested != nil
             }
         }
     }
 
-    func refresh() {
+    // An explicit foreground refresh also covers a keyring change while an
+    // unrelated file remains present. Scheduled reads keep their normal reuse.
+    func refresh() { requestSample(reconnect:true) }
+
+    private func requestSample(reconnect: Bool = false) {
         guard !fetching, !applying else { return }
         fetching = true
+        let current = generation
         if backgroundProvidesSamples {
-            requestTime = Date()
-            do { try Protection.requestSample() }
-            catch {
-                problem = "后台刷新失败：" + error.localizedDescription
-                requestTime = nil
-                fetching = false
+            background.priorError = report?.last_error_at
+            let requested = Date()
+            background.requested = requested
+            services.async { [weak self, source] in
+                guard current.isCurrent else { return }
+                do { try source.request() }
+                catch {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation === current, background.requested == requested else { return }
+                        problem = "后台刷新失败：" + error.localizedDescription
+                        background.requested = nil
+                        background.failure = problem
+                        fetching = false
+                    }
+                }
             }
             return
         }
-        let current = generation
-        reads.async { [weak self, reader] in
-            let result = Result { try reader.read() }
-            let date = Date()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.generation == current else { return }
-                fetching = false
-                now = date
-                switch result {
-                case let .success(value):
+        pollTimer?.invalidate()
+        retryAt = nil
+        if wakePending { readingAfterWake = true; wakePending = false }
+        let started = source.date()
+        lastAttempt = started
+        reads.async { [weak self, source, archive] in
+            guard current.isCurrent else { return }
+            do {
+                if reconnect { source.close() }
+                let value = try source.read()
+                let date = source.date()
+                guard current.isCurrent else { return }
+                let publication = archive.publish(value, at: date, fromGuard: false) {
+                    current.isCurrent && value.loginMark == source.login()?.mark
+                }
+                guard value.loginMark == source.login()?.mark else { throw QuotaError("登录已更新") }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation === current else { return }
+                    fetching = false
+                    now = source.date()
+                    lastFailure = nil
+                    retry = ForegroundRetry()
+                    defer { scheduleRead(after: started) }
+                    guard !publication.superseded else { restoreLatest(); return }
                     snapshot = value
                     updated = date
                     problem = nil
-                    sharingProblem = QuotaArchive.publish(value, at: date, fromGuard: false)
-                    history = WeekHistory.load()
-                case .failure(let error): problem = error.localizedDescription
+                    sharingProblem = publication.problem
+                    history = publication.history
+                    changes = publication.changes
+                }
+            } catch {
+                let mark = source.login()?.mark
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation === current else { return }
+                    fetching = false
+                    now = source.date()
+                    discardChangedLogin(mark)
+                    problem = error.localizedDescription
+                    retry.record(at: now)
+                    lastFailure = error as? ReadFailure
+                    let transient = lastFailure?.temporary == true
+                    scheduleRead(after: started, wakeRetry: readingAfterWake && transient)
                 }
             }
         }
     }
 
-    func apply(_ policy: GuardSettings, completion: @escaping (Bool) -> Void) {
+    func reviewSettings(_ completion: @escaping (Result<GuardReview, Error>) -> Void) {
+        services.async { [source] in
+            let result = Result {
+                let settings = try source.settings() ?? GuardSettings()
+                return GuardReview(saved: settings, loaded: try source.isLoaded())
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func apply(_ policy: GuardSettings, expected: GuardSettings, completion: @escaping (Bool) -> Void) {
         guard !applying else { return }
         applying = true
+        generation.cancel()
+        generation = SampleEpoch()
+        resetSampling()
         settingsProblem = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try Protection.apply(policy) }
+        services.async {
+            let result = Result { try self.source.apply(policy, expected) }
             DispatchQueue.main.async {
                 self.applying = false
+                self.fetching = true
                 self.reconcile(forceCheck: true, restart: true)
                 switch result {
                 case .success: completion(true)
                 case .failure(let error):
-                    self.settingsProblem = "保存失败：" + error.localizedDescription
+                    self.settingsProblem = SettingsFailure(error)
                     completion(false)
                 }
             }
@@ -185,177 +452,192 @@ final class Model: ObservableObject {
 
     func publishWidget() {
         let monthly = (UserDefaults.standard.object(forKey: "monthlyCNY") as? Double) ?? Cost.defaultMonthly
-        do { try QuotaArchive.updateMonthly(monthly); sharingProblem = nil }
-        catch { sharingProblem = "小组件数据同步失败。" }
-    }
-}
-
-private let ink = Color(red: 0.09, green: 0.18, blue: 0.18)
-private let teal = Color(red: 0.02, green: 0.40, blue: 0.38)
-private let brass = Color(red: 0.54, green: 0.31, blue: 0.10)
-private let paper = Color(red: 0.97, green: 0.97, blue: 0.95)
-
-private struct PaceScale: View {
-    let pace: Pace
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            GeometryReader { proxy in
-                let w = proxy.size.width
-                ZStack(alignment: .leading) {
-                    Capsule().fill(teal.opacity(0.12)).frame(height: 10)
-                    Capsule().fill(teal).frame(width: w * pace.used, height: 10)
-                    RoundedRectangle(cornerRadius: 1).fill(brass)
-                        .frame(width: 3, height: 21)
-                        .offset(x: (w - 3) * pace.elapsed)
-                }
-            }.frame(height: 21)
-            HStack(spacing: 16) {
-                Label("实际已用 " + pct(pace.used), systemImage: "circle.fill").foregroundStyle(teal)
-                Label("按时间应已用 " + pct(pace.elapsed), systemImage: "line.diagonal").foregroundStyle(brass)
-            }.font(.system(size: 12, weight: .medium))
+        files.async { [weak self] in
+            let saved = (try? QuotaArchive.updateMonthly(monthly)) != nil
+            DispatchQueue.main.async { [weak self] in
+                if !saved { self?.sharingProblem = "月费未同步" }
+                else if self?.sharingProblem == "月费未同步" { self?.sharingProblem = nil }
+            }
         }
     }
 }
 
 struct Panel: View {
     @ObservedObject var model: Model
+    let apiCredits: APICreditStore
     @Binding var showMenuBarQuota: Bool
     @AppStorage("monthlyCNY") private var monthly = Cost.defaultMonthly
     @Binding var showDesktopFee: Bool
+    @Environment(\.colorScheme) private var scheme
+    private var colors: QuotaPalette { QuotaPalette(scheme: scheme) }
+    private var teal: Color { colors.accent }
+    private var brass: Color { colors.marker }
+    private var tokenStore: TokenHistoryStore { model.tokenStore }
     @State private var showProtection = false
-    @State private var comparisonInfo = false
+    @ViewBuilder private var otherWindows: some View {
+        if let limit = model.snapshot {
+            ForEach(Array(limit.windows.enumerated()), id: \.offset) { _, window in
+                if let mins = window.windowDurationMins, mins > 0, mins != 10080,
+                   let synced = model.updated, synced <= model.now, window.progress(at: synced) != nil {
+                    let period = mins % 60 == 0 ? "\(mins / 60) 小时" : "\(mins) 分钟"
+                    HStack {
+                        Text(period + "窗口").fontWeight(.medium)
+                        if let p = window.progress(at: model.now) {
+                            Text((model.stale ? "上次剩余 " : "剩余 ") + pct(p.quotaLeft)).foregroundStyle(teal).bold()
+                            Spacer()
+                            Text(durationText(p.remaining) + "后重置").foregroundStyle(.secondary)
+                        } else {
+                            Spacer()
+                            Text("等待读数").foregroundStyle(.secondary)
+                        }
+                    }.font(.callout)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(colors.surface, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+    @State private var showBudget = false
+    @AppStorage("weeklyBudgetReserve") private var reserve = 5
     @State private var editing = false
-    @State private var draft = ""
-    private var amount: Double? {
-        guard let v = Double(draft.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite,
-              v >= 0, v <= 1000000 else { return nil }
-        return v
-    }
-    private func dateText(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "M 月 d 日 HH:mm"
-        return f.string(from: date)
-    }
     private func stat(_ label: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(size: 17, weight: .semibold)).monospacedDigit()
+            Text(label).font(.callout).foregroundStyle(.primary.opacity(0.75))
+            Text(value).font(.system(size: 16, weight: .semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
+    private func timeStat(_ title: String, _ value: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title).foregroundStyle(.secondary)
+            Text(value).fontWeight(.semibold).monospacedDigit()
+        }.font(.callout).accessibilityElement(children: .combine)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Image(systemName: "clock.badge.checkmark").foregroundStyle(teal)
-                Text("Codex 额度时钟").font(.system(size: 20, weight: .bold))
-                Spacer()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Codex 额度时钟").font(.system(size: 17, weight: .bold))
+                    .lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 0)
+                TokenHistoryButton(model: model, store: tokenStore)
                 Button {
-                    model.reconcile(forceCheck: true)
                     model.settingsProblem = nil
                     showProtection = true
                 } label: {
-                    Label("保护与刷新", systemImage: "shield")
+                    Label(Protection.title, systemImage: Protection.symbol)
                 }
-                Button { model.refresh() } label: {
-                    Label(model.fetching ? "读取中" : "刷新", systemImage: "arrow.clockwise")
-                }.disabled(model.fetching)
-            }
-            if let week = model.snapshot?.week, let p = week.progress(at: model.now), let reset = week.resetsAt {
-                VStack(alignment: .leading, spacing: 13) {
+                Button {
+                    model.refresh()
+                    apiCredits.refresh(force: true)
+                } label: {
+                    Label(model.fetching ? "同步中" : (model.problem == nil ? "刷新" : "重试"), systemImage: "arrow.clockwise")
+                }.keyboardShortcut("r").disabled(model.fetching).help("刷新 Codex 额度和已连接的 API 组织费用")
+            }.controlSize(.small)
+            if let week = model.snapshot?.week, let p = model.visibleWeek, let reset = week.resetsAt {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .bottom) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 0) {
                             HStack {
-                                Text("本周剩余额度").font(.callout)
-                                if model.stale { Text("待更新").font(.caption.bold()).foregroundStyle(brass) }
-                            }
-                            Text(pct(1 - p.used)).font(.system(size: 53, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(teal)
-                        }
-                        Spacer()
-                        VStack(alignment: .trailing, spacing: 5) {
-                            Text("距离重置还有 " + durationText(p.remaining)).fontWeight(.medium)
-                            Text(dateText(Date(timeIntervalSince1970: reset)) + " 重置").font(.caption).foregroundStyle(.secondary)
-                        }.padding(.bottom, 7)
-                    }
-                    PaceScale(pace: p)
-                    if let plus = PlusComparison.estimatedWeeks(used: p.used, plan: model.snapshot?.codexLimit.planType) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                Text("折合 Plus 周额度").fontWeight(.medium)
-                                Text("约 " + pct(plus)).bold().monospacedDigit()
-                                Spacer()
-                                Button { comparisonInfo.toggle() } label: {
-                                    Image(systemName: "info.circle")
-                                }.buttonStyle(.plain).accessibilityLabel("Plus 额度换算说明")
-                                .popover(isPresented: $comparisonInfo) {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        Text("Plus 额度怎么读").font(.headline)
-                                        Text("Pro 100 原标准用量为 Plus 的 5 倍，10 月 29 日翻倍。这里按约 10 倍估算，每 100% 代表一份 Plus 周额度。")
-                                        Text("近 5 小时取相同周周期的累计用量差。采样间有空档时显示范围或已观测用量。")
-                                        Text("Plus 的 5 小时窗口从上一窗口结束后的首条消息起算。官方举例：GPT-6 Astra 约 5–45 条本地消息，GPT-6.1 Sol 约 15–160 条，随任务变化。")
-                                        Link("OpenAI 套餐调整记录", destination: URL(string: "https://help.openai.com/en/articles/6825453-chatgpt-release-notes")!)
-                                        Link("OpenAI 五小时额度说明", destination: URL(string: "https://help.openai.com/en/articles/20001516")!)
-                                    }.font(.callout).fixedSize(horizontal: false, vertical: true).padding(14).frame(width: 310)
+                                Text(model.stale ? "上次剩余" : "本周剩余").font(.headline)
+                                if model.stale {
+                                    Text(model.fetching ? "同步中" : (model.issueBadge ?? (model.problem == nil ? "待更新" : "同步失败"))).font(.callout.bold()).foregroundStyle(brass)
+                                } else {
+                                    Button("预算") { showBudget = true }
+                                        .buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(teal)
+                                        .accessibilityLabel("分配本周剩余额度")
+                                        .popover(isPresented: $showBudget) {
+                                            BudgetPopover(model: model, reserve: $reserve)
+                                        }
                                 }
                             }
-                            if let updated = model.updated, let recent = model.history.recentUsage(through: updated, week: week) {
-                                Text("近 5 小时 · Pro " + recent).foregroundStyle(.secondary)
-                            }
-                        }.font(.callout)
+                            let balance = WeeklyBudget.Remainder(used:week.usedPercent, reserve:reserve)?.balanceText ?? pct(p.quotaLeft)
+                            Text(balance)
+                                .font(.system(size: 48, weight: .semibold, design: .rounded))
+                                .monospacedDigit().foregroundStyle(teal)
+                                .accessibilityLabel((model.stale ? "上次剩余 " : "本周剩余 ") +
+                                    balance.replacingOccurrences(of:"<",with:"小于").replacingOccurrences(of:">",with:"大于"))
+                        }.accessibilityElement(children: .contain)
+                        Spacer(minLength: 6)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            Text(durationText(p.remaining) + "后重置").font(.headline)
+                            Text(ClockStamp.long(Date(timeIntervalSince1970: reset))).font(.callout).foregroundStyle(.secondary)
+                        }.padding(.bottom, 6).accessibilityElement(children: .combine)
                     }
+                    RemainingScale(pace: p, colors: colors)
+                    HStack {
+                        HStack(spacing: 6) {
+                            Capsule().fill(brass).frame(width: 3, height: 12)
+                            Text("时间剩余 " + pct(p.timeLeft))
+                        }.foregroundStyle(brass)
+                        Spacer()
+                        if !model.stale {
+                            Text(p.comparison).foregroundStyle(p.reserve < 0 ? brass : teal)
+                                .help("按均匀用量折算，时间差为 " + durationText(abs(p.reserve) * p.duration))
+                        } else if let date = model.updated {
+                            Text("上次同步 " + syncStamp(date, at: model.now)).foregroundStyle(.secondary)
+                        }
+                    }.font(.callout.weight(.medium)).monospacedDigit().accessibilityElement(children: .combine)
                     Divider()
                     HStack {
-                        stat("已用额度折合时间", durationText(p.timeEquivalent))
-                        stat("本周实际已过", durationText(p.elapsed * p.duration))
-                    }
-                    Text(abs(p.gap) < 0.0005 ? "用量与均匀进度基本一致" :
-                            "比均匀进度" + (p.gap > 0 ? "快 " : "慢 ") + durationText(p.gapTime)
-                            + String(format: "  ·  相差 %.1f 个百分点", abs(p.gap) * 100))
-                        .font(.callout.weight(.medium)).foregroundStyle(p.gap > 0 ? brass : teal)
-                }.padding(19).background(.white, in: RoundedRectangle(cornerRadius: 14))
-                if let clock = week.feeClock(monthly: monthly) {
-                    UsageChart(points: model.history.reset == week.resetsAt ? model.history.points : [], clock: clock)
-                }
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("订阅费折算").font(.headline)
+                        timeStat("本周已过", durationText(p.elapsed * p.duration))
                         Spacer()
-                        Button("月费 " + Cost.cny(monthly) + "  ✎") {
-                            draft = String(format: "%.2f", monthly)
-                            editing = true
+                        timeStat("已用额度折合", durationText(p.timeEquivalent))
+                            .help("按一周均匀分配，将已用额度换算成时间")
+                    }
+                    if let updated = model.updated,
+                       let recent = model.history.recentUsage(through: updated, week: week, stale: model.stale) {
+                        HStack(spacing: 10) {
+                            Text(recent.period).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            Text(recent.detail).fontWeight(.medium)
+                        }.font(.callout).monospacedDigit().accessibilityElement(children: .combine)
+                    }
+                }.padding(14).background(colors.surface, in: RoundedRectangle(cornerRadius: 14))
+                if let clock = week.feeClock(monthly: monthly) {
+                    UsageChart(points: model.history.reset == week.resetsAt ? model.history.points : [], clock: clock,
+                               owner: model.history.owner, tokenStore: tokenStore, exporter: model.readingExport)
+                        .equatable().id(WeekRange.Scope(owner: model.history.owner ?? "", reset: clock.end))
+                }
+                otherWindows
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("订阅费折算").font(.headline).help("每周分摊金额按月费 × 12 ÷ 52 计算。")
+                        Spacer()
+                        Button { editing = true } label: {
+                            HStack(spacing: 5) {
+                                Text("月费 " + Cost.displayCNY(monthly))
+                                Image(systemName: "pencil").accessibilityHidden(true)
+                            }
                         }.buttonStyle(.plain).foregroundStyle(teal)
+                            .accessibilityLabel("编辑月费，当前 " + Cost.displayCNY(monthly))
                     }
                     HStack {
-                        stat("平均每周", Cost.cny(Cost.weekly(monthly)))
-                        stat("已用额度对应", Cost.cny(Cost.weekly(monthly) * p.used))
+                        stat("平均每周", Cost.displayCNY(Cost.weekly(monthly)))
+                        stat("按用量分摊", Cost.displayCNY(Cost.weekly(monthly) * p.used))
                         if let clock = week.feeClock(monthly: monthly) {
                             VStack(alignment: .leading, spacing: 5) {
-                                Text("本周按时间分摊").font(.caption).foregroundStyle(.secondary)
-                                LiveFee(clock: clock, onAC: model.onAC, now: model.now, size: 17)
+                                Text("按时间分摊").font(.callout).foregroundStyle(.primary.opacity(0.75))
+                                LiveFee(clock: clock, onAC: model.onAC, now: model.now, size: monthly >= 100000 ? 14 : 16)
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 6)
-                                    .background(ink, in: RoundedRectangle(cornerRadius: 5))
+                                    .background(Color(red: 0.06, green: 0.19, blue: 0.18), in: RoundedRectangle(cornerRadius: 5))
                             }.font(.system(size: 17, weight: .semibold)).monospacedDigit()
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    Text("按一年 52 周分摊月费，金额单位为人民币。").font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 3)
             } else {
-                if model.stale { Text("待更新").font(.caption.bold()).foregroundStyle(brass) }
-                Text(model.snapshot == nil ? (model.fetching ? "正在读取 Codex 账户额度…" : "周额度暂不可用") :
-                        (model.snapshot?.week == nil ? "当前账户未返回七天额度。" : "本周期数据已到期或缺少重置时间，请刷新。"))
-                    .padding(.vertical, 35)
+                Text(model.snapshot == nil && model.fetching ? "正在同步周额度…" : model.status.title)
+                    .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 35)
+                    .background(colors.surface, in: RoundedRectangle(cornerRadius: 14))
+                otherWindows
             }
-            if let limit = model.snapshot {
-                ForEach(Array(limit.windows.enumerated()), id: \.offset) { _, window in
-                    if let mins = window.windowDurationMins, mins != 10080, let p = window.progress(at: model.now) {
-                        Text("\(mins) 分钟窗口 · 剩余 \(pct(1 - p.used)) · \(durationText(p.remaining))后重置").font(.callout)
-                    }
-                }
-            }
+            APICreditRow(store: apiCredits, now: model.now,
+                         pro100MonthlyCNY: model.snapshot?.codexLimit.planType == "prolite" ? monthly : nil)
             if let problem = model.sharingProblem { Text(problem).foregroundStyle(brass) }
-            if let problem = model.problem {
-                Text(problem + (model.updated != nil ? " 显示上次成功读取的数据。" : "")).font(.callout).foregroundStyle(brass)
+            if let problem = model.problem, !model.fetching, model.issueBadge == nil {
+                Text(problem).font(.callout).foregroundStyle(brass)
             }
             HStack {
                 Toggle("在菜单栏显示额度", isOn: $showMenuBarQuota)
@@ -363,29 +645,82 @@ struct Panel: View {
                 Toggle("桌面实时金额卡", isOn: $showDesktopFee)
             }.toggleStyle(.switch).controlSize(.small)
             HStack {
-                Circle().fill(!model.stale && model.problem == nil && model.updated != nil ? teal : brass).frame(width: 6, height: 6)
-                Text(model.updated.map { "同步 " + $0.formatted(.dateTime.hour().minute().second()) } ?? "尚未同步")
-                Spacer()
-                Text("每 " + refreshIntervalText(model.settings.interval) + " · 保护" + model.protectionStatus)
-            }.font(.caption).foregroundStyle(.secondary)
+                Circle().fill(model.status == .available && !model.stale ? teal : brass).frame(width: 6, height: 6)
+                let stampOnCard = model.stale && model.visibleWeek != nil && model.updated != nil
+                if !stampOnCard {
+                    Text(model.updated.map { "上次同步 " + syncStamp($0, at: model.now) } ?? "尚未同步")
+                    Spacer()
+                }
+                let retry = model.retryAt.map { "自动重试 " + ClockStamp.seconds($0) }
+                #if LOCAL_BUILD
+                Text(retry ?? ("每 " + refreshIntervalText(model.settings.interval) + "刷新"))
+                if stampOnCard { Spacer() }
+                #else
+                Text(retry ?? ("每 " + refreshIntervalText(model.settings.interval) + "检查"))
+                if stampOnCard { Spacer() } else { Text("·") }
+                Text((model.serviceProblem == nil ? "保护" : "") + model.protectionStatus)
+                #endif
+            }.font(.callout).foregroundStyle(.primary.opacity(0.75))
         }
-        .padding(22).frame(width: 485).foregroundStyle(ink).background(paper)
-        .preferredColorScheme(.light)
+        .padding(20).frame(width: 485).background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: monthly) { _, _ in model.publishWidget() }
         .sheet(isPresented: $showProtection) {
-            ProtectionPanel(model: model, settings: model.settings)
+            ProtectionPanel(model: model)
         }
         .sheet(isPresented: $editing) {
-            VStack(alignment: .leading, spacing: 15) {
-                Text("每月实付订阅费").font(.headline)
-                HStack { Text("人民币 ¥"); TextField("690.00", text: $draft).textFieldStyle(.roundedBorder) }
-                HStack {
-                    Spacer()
-                    Button("取消") { editing = false }.keyboardShortcut(.cancelAction)
-                    Button("保存") { if let amount { monthly = amount; editing = false } }
-                        .keyboardShortcut(.defaultAction).disabled(amount == nil)
-                }
-            }.padding(22).frame(width: 280)
+            MonthlyFeeEditor(initial: String(format: "%.2f", monthly), used: model.visibleWeek?.used) {
+                monthly = $0
+            }
         }
+    }
+}
+
+struct MonthlyFeeEditor: View {
+    @State private var draft: String
+    let used: Double?
+    let save: (Double) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    init(initial: String, used: Double?, save: @escaping (Double) -> Void) {
+        _draft = State(initialValue: initial)
+        self.used = used
+        self.save = save
+    }
+
+    var body: some View {
+        let amount = AmountField.monthly(draft)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("每月实付订阅费").font(.headline)
+            HStack(spacing: 10) {
+                Text("人民币 ¥")
+                TextField("690.00", text: $draft)
+                    .accessibilityLabel("每月实付人民币金额")
+                    .textFieldStyle(.roundedBorder).monospacedDigit()
+            }
+            Group {
+                if let amount {
+                    let weekly = Cost.weekly(amount)
+                    HStack(spacing: 10) {
+                        Text("每周 " + Cost.displayCNY(weekly))
+                        if let used { Text("已用分摊 " + Cost.displayCNY(weekly * used)) }
+                    }.monospacedDigit().foregroundStyle(.secondary)
+                } else if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("输入 0 至 1,000,000 元，最多两位小数")
+                        .foregroundStyle(QuotaPalette(scheme: scheme).marker)
+                } else {
+                    Text("每周分摊 —").foregroundStyle(.secondary)
+                }
+            }.font(.callout).lineLimit(1).minimumScaleFactor(0.85)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存") {
+                    guard let amount else { return }
+                    save(amount)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction).disabled(amount == nil)
+            }
+        }.padding(20).frame(width: 330, alignment: .leading)
     }
 }

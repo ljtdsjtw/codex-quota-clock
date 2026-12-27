@@ -7,6 +7,9 @@ struct ImpactAmount: View {
     let tickSecond: Int
     let size: CGFloat
     let rounded: Bool
+    #if OFFLINE_PREVIEW
+    var previewPhase: Double? = nil
+    #endif
     private let ink = Color(red: 216/255, green: 1, blue: 228/255)
 
     var body: some View {
@@ -14,25 +17,13 @@ struct ImpactAmount: View {
         let after = Array(amount.dropFirst())
         let flights = ExitFlight.columns(for: after, tick: tickSecond)
         let schedule = CarrySchedule(before: before, after: after)
-        Color.clear.keyframeAnimator(initialValue: 1.0, trigger: amount) { _, phase in
-            HStack(spacing: 0) {
-                Text("¥")
-                ForEach(after.indices, id: \.self) { i in
-                    let prior = i + before.count - after.count
-                    let old = before.indices.contains(prior) ? String(before[prior]) : ""
-                    let new = String(after[i])
-                    if let start = schedule.starts[i] {
-                        let elapsed = phase * CarrySchedule.duration - start
-                        let weight = schedule.weights[i]
-                        if elapsed <= 0 {
-                            Text(new).hidden().overlay { Text(old) }
-                        } else if elapsed < schedule.fall + CarrySchedule.settle {
-                            ImpactDigit(old: old, new: new, elapsed: elapsed, fall: schedule.fall,
-                                        weight: weight, unit: size / 100, flight: flights[i])
-                        } else { Text(new) }
-                    } else { Text(new) }
-                }
-            }
+        Color.clear.keyframeAnimator(initialValue: 1.0, trigger: amount) { _, position in
+            #if OFFLINE_PREVIEW
+            let phase = previewPhase ?? position
+            #else
+            let phase = position
+            #endif
+            AmountRow(before:before, after:after, flights:flights, schedule:schedule, size:size, phase:phase)
             .font(.system(size: size, weight: .semibold, design: rounded ? .rounded : .default))
             .monospacedDigit()
             .foregroundStyle(ink)
@@ -42,21 +33,83 @@ struct ImpactAmount: View {
             .clipped()
         } keyframes: { _ in
             MoveKeyframe(0.0)
-            LinearKeyframe(1.0, duration: CarrySchedule.duration)
+            LinearKeyframe(1.0, duration: schedule.duration)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: amount))
     }
 }
 
+private struct AmountRow: View {
+    let before: [Character]
+    let after: [Character]
+    let flights: [ExitFlight]
+    let schedule: CarrySchedule
+    let size: CGFloat
+    let phase: Double
+
+    var body: some View {
+        let inserted = max(0, after.count - before.count)
+        HStack(spacing:0) {
+            if inserted > 0 {
+                Text("¥").hidden()
+                HStack(spacing:0) { cells(0..<inserted) }
+                    .overlay {
+                        GeometryReader { box in
+                            Text("¥").fixedSize()
+                                .frame(width:0,height:box.size.height,alignment:.trailing)
+                                .offset(x:box.size.width * schedule.symbolOffset(at:phase * schedule.duration))
+                        }
+                    }
+            } else { Text("¥") }
+            cells(inserted..<after.count)
+        }
+    }
+
+    private func cells(_ range: Range<Int>) -> some View {
+        ForEach(range, id: \.self) { i in
+            let prior = i + before.count - after.count
+            let old = before.indices.contains(prior) ? String(before[prior]) : ""
+            let new = String(after[i])
+            if let start = schedule.starts[i] {
+                let elapsed = phase * schedule.duration - start
+                let weight = schedule.weights[i]
+                if elapsed <= 0 {
+                    Text(new).hidden().overlay { Text(old) }
+                } else if elapsed < schedule.fall + CarrySchedule.settle {
+                    ImpactDigit(old: old, new: new, elapsed: elapsed, fall: schedule.fall,
+                                weight: weight, unit: size / 100, flight: flights[i])
+                } else { Text(new) }
+            } else if after[i] == "," && prior < 0 {
+                Text(new).opacity(schedule.showSeparator(at:i, elapsed:phase * schedule.duration) ? 1 : 0)
+            } else { Text(new) }
+        }
+    }
+}
+
 // Finish the whole carry before the next one-second clock tick. Each falling
 // digit reaches the baseline before the next one departs; exits may overlap.
-private struct CarrySchedule {
+struct CarrySchedule {
     static let settle = 0.285
-    static let duration = 0.95
+    let duration: Double
     let starts: [Double?]
     let weights: [Double]
     let fall: Double
+
+    // A new digit needs one column and, on some carries, a separator. Move
+    // the symbol by that exact measured width as the new digit arrives.
+    func symbolOffset(at elapsed: Double) -> Double {
+        guard let first = starts.first, let start = first else { return 0 }
+        let t = min(1, max(0, (elapsed - start) / fall))
+        return 1 - t * t * (3 - 2 * t)
+    }
+
+    // Reserve the new separator's width throughout the carry, exposing its
+    // ink only once the digit to its left reaches the baseline.
+    func showSeparator(at index: Int, elapsed: Double) -> Bool {
+        guard index > 0, starts.indices.contains(index), let start = starts[index-1] else { return true }
+        return elapsed >= start + fall
+    }
 
     init(before: [Character], after: [Character]) {
         let places = after.indices.reversed().filter { after[$0].isNumber }
@@ -66,6 +119,10 @@ private struct CarrySchedule {
         }
         let slot = min(0.100, 0.65 / Double(max(1, changed.count)))
         fall = slot * 0.86
+        // Preserve the position at every elapsed time, and return the final
+        // glyph as soon as the last moving column has settled.
+        duration = changed.isEmpty ? 0.001 :
+            min(0.95, Double(changed.count - 1) * slot + fall + Self.settle + 0.00001)
         var starts = [Double?](repeating: nil, count: after.count)
         var weights = [Double](repeating: 0, count: after.count)
         for (order, i) in changed.enumerated() { starts[i] = Double(order) * slot }

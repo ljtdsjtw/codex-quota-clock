@@ -6,3 +6,5 @@
 .env
 week.json
 history.json
+history-next.json
+api-credits.json
