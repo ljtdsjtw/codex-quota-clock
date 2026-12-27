@@ -9,7 +9,15 @@ import SwiftUI
         }
         let week = Pace(duration: 604800, remaining: 302400, used: 0.22)
         let short = Pace(duration: 18000, remaining: 7210, used: 0.95)
-        check(MenuDisplay.standard.text(week: week, short: short, stale: false) == "余 78%")
+        check(MenuDisplay.standard.text(week: week, short: short, stale: false) == "78%")
+        check(MenuDisplay.standard.text(week: week, short: short, stale: true) == "上次余 78%")
+        check(WeekMeter(short, stale: false) == nil && WeekMeter(week, stale: true) == nil)
+        let meter = WeekMeter(week, stale: false)!
+        check(meter.detail == "时间剩余 50%  ·  比均匀进度多 28 个百分点")
+        check(meter.spoken == "本周时间剩余 50%，比均匀进度多 28 个百分点")
+        let symbol = WeekSymbol(meter)
+        check(symbol.image.size == NSSize(width: 18, height: 14) && symbol.image.isTemplate)
+        check(symbol.image === WeekSymbol(meter).image)
         check(MenuDisplay.compact.text(week: week, short: short, stale: false) == "78%")
         check(MenuDisplay.both.text(week: week, short: short, stale: false) == "周 78% · 5h 5%")
         check(MenuDisplay.both.text(week: week, short: nil, stale: false) == "周 78%")
@@ -87,6 +95,12 @@ import SwiftUI
         check(model.menuAccessibility(.both).contains("本周剩余 10%"))
         check(model.menuAccessibility(.both).contains("五小时剩余 60%"))
         check(!model.menuAccessibility(.standard).contains("五小时"))
+        check(model.menuAccessibility(.standard).contains("本周时间剩余 14.3%"))
+        check(model.menuMeter(.standard,resetWhenEmpty:true)?.balance == model.visibleWeek?.quotaLeft)
+        model.problem = "offline"
+        check(model.menuMeter(.standard,resetWhenEmpty:true) == nil)
+        check(!model.menuAccessibility(.standard).contains("均匀进度"))
+        model.problem = nil
         check(model.menuAccessibility(.time).contains("1 天后重置"))
         check(model.menuAccessibility(.pace).contains("比均匀进度少 4.3 个百分点"))
         let amount = model.menuBudget(.budget,reserve:5)

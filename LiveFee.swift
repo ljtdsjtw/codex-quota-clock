@@ -142,17 +142,24 @@ struct DesktopFeeContent: View {
     }
     private var quotaLabel: String { stale || status == .outdated ? "上次剩余 " : "本周剩余 " }
 
+    var weekMeter: WeekMeter? {
+        guard hasReading, status == .available else { return nil }
+        return WeekMeter(pace, stale: stale)
+    }
+
     var spoken: String {
         guard hasReading, let clock, let pace else { return status.title }
         let amount = String(format: "%.2f 元", clock.value(at: now))
         let used = String(format: "%.2f 元", clock.total * pace.used)
         let quota = pct(pace.quotaLeft).replacingOccurrences(of: "<", with: "小于")
             .replacingOccurrences(of: ">", with: "大于")
-        return amount + "，" + quotaLabel + quota + "，已用分摊 " + used + (onAC ? "，接通电源" : "，电池供电")
+        let balance = amount + "，" + quotaLabel + quota + "，已用分摊 " + used
+        let detail = weekMeter.map { "。" + $0.spoken } ?? ""
+        return balance + detail + (onAC ? "，接通电源" : "，电池供电")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Codex · 本周时间分摊")
                 Spacer()
@@ -162,13 +169,15 @@ struct DesktopFeeContent: View {
                 LiveFee(clock: clock, onAC: onAC, now: now,
                         size: Self.amountSize(for: clock), rounded: true)
                     .foregroundStyle(Color(red: 216/255, green: 1, blue: 228/255))
+                    .frame(height: 46)
                 Text(quotaLabel + pct(pace.quotaLeft) + " · 已用 " + Cost.displayCNY(clock.total * pace.used))
                     .lineLimit(1).minimumScaleFactor(0.85)
                     .font(.caption).foregroundStyle(.white)
+                if let weekMeter { DesktopWeekRail(meter: weekMeter) }
             } else {
                 Text(status.title).foregroundStyle(.white)
             }
-        }.padding(Self.inset).frame(width: Self.cardSize.width, height: Self.cardSize.height)
+        }.padding(.horizontal, Self.inset).frame(width: Self.cardSize.width, height: Self.cardSize.height)
             .background(Color(red: 0.055, green: 0.18, blue: 0.18), in: RoundedRectangle(cornerRadius: 18))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Codex 本周时间分摊")

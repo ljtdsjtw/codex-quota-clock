@@ -108,6 +108,9 @@ struct MenuControls: View {
         let budget = model.menuBudget(display, reserve:reserve)
         let summary = model.menuSummary(using:budget)
         Text(summary).accessibilityLabel(summary.replacingOccurrences(of:"<",with:"小于").replacingOccurrences(of:">",with:"大于"))
+        if let meter = model.menuMeter(display, resetWhenEmpty: resetWhenEmpty) {
+            Text(meter.detail).accessibilityLabel(meter.spoken)
+        }
         if let budget {
             Text(budget.menuDetail)
                 .accessibilityLabel(budget.menuDetail.replacingOccurrences(of:"<",with:"小于"))

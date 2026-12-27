@@ -5,7 +5,7 @@ enum MenuDisplay: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .standard: return "图标和周余额"
+        case .standard: return "周余额和时间刻度"
         case .compact: return "仅周余额"
         case .time: return "周余额和倒计时"
         case .pace: return "周余额和进度差（pp 为百分点）"
@@ -43,7 +43,7 @@ enum MenuDisplay: String, CaseIterable {
         if self != .both && resetWhenEmpty && !stale && week.used == 1 { return lane(week) }
         let balance = pct(week.quotaLeft)
         switch self {
-        case .standard: return (stale ? "上次余 " : "余 ") + balance
+        case .standard: return (stale ? "上次余 " : "") + balance
         case .compact: return last + balance
         case .time: return last + balance + " · " + Self.countdown(week.remaining)
         case .budget:
@@ -76,6 +76,12 @@ extension Model {
         return window.progress(at: now)
     }
 
+    func menuMeter(_ display: MenuDisplay, resetWhenEmpty: Bool) -> WeekMeter? {
+        guard display == .standard, status == .available, let week = visibleWeek,
+              !(resetWhenEmpty && week.used == 1) else { return nil }
+        return WeekMeter(week, stale: stale)
+    }
+
     func menuBudget(_ display: MenuDisplay, reserve: Int) -> WeeklyBudget.Remainder? {
         // Use the original percentage. A round trip through Pace.used can
         // turn an exact hundredth into a value just above the boundary.
@@ -91,6 +97,9 @@ extension Model {
                 phrases.append("本周额度已用尽，" + durationText(week.remaining) + "后重置")
             } else {
                 phrases.append(menuSummary(using:display == .budget && !stale ? budget : nil))
+                if let meter = menuMeter(display, resetWhenEmpty: resetWhenEmpty) {
+                    phrases.append(meter.spoken)
+                }
                 if display == .pace && !stale { phrases.append(week.comparison) }
                 if display == .budget, !stale, let budget { phrases.append(budget.menuDetail) }
                 if display == .time { phrases.append(durationText(week.remaining) + "后重置") }
@@ -130,11 +139,27 @@ struct MenuReadout: View {
     @AppStorage("menuResetWhenEmpty") private var resetWhenEmpty = true
     var body: some View {
         let budget = model.menuBudget(display, reserve:reserve)
-        if display == .standard { Image(systemName: "gauge.with.dots.needle.67percent").accessibilityHidden(true) }
-        Text(display.text(week: model.visibleWeek, short: model.shortPace, stale: model.stale,
-                          budget:budget, resetWhenEmpty:resetWhenEmpty))
+        let title = display.text(week: model.visibleWeek, short: model.shortPace, stale: model.stale,
+                                 budget: budget, resetWhenEmpty: resetWhenEmpty)
+        let spoken = model.menuAccessibility(display, budget: budget, resetWhenEmpty: resetWhenEmpty)
+        if let meter = model.menuMeter(display, resetWhenEmpty: resetWhenEmpty) {
+            Image(nsImage: WeekSymbol(meter).image).accessibilityHidden(true)
+        }
+        Text(title)
             .monospacedDigit()
-            .accessibilityLabel(model.menuAccessibility(display,budget:budget,resetWhenEmpty:resetWhenEmpty))
+            .accessibilityLabel(spoken)
+            .onChange(of: spoken, initial: true) { _, label in
+                // MenuBarExtra can expose just the visual title. Wait for AppKit
+                // to install it, then label only this app's own matching extra.
+                DispatchQueue.main.async {
+                    guard let bar = NSApp?.accessibilityExtrasMenuBar() as? NSAccessibilityProtocol,
+                          let items = bar.accessibilityChildren(), items.count == 1,
+                          let item = items.first as? NSAccessibilityProtocol,
+                          item.accessibilityRole() == .menuBarItem,
+                          item.accessibilityTitle() == title else { return }
+                    item.setAccessibilityLabel(label)
+                }
+            }
     }
 }
 

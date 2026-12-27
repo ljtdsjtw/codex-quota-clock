@@ -52,6 +52,21 @@ for (one, first) in options {
                     let s = allowed && (names.contains("short") || names.contains("emptyShort")) && sec<600
                     let w0 = w && names.contains("emptyWeek")
                     let s0 = s && names.contains("emptyShort")
+                    for reset in [false, true] {
+                        let meter = model.menuMeter(.standard, resetWhenEmpty:reset)
+                        let show = w && !stale && !(reset && w0)
+                        precondition((meter != nil) == show)
+                        if let meter {
+                            precondition(abs(meter.balance - (w0 ? 0 : 0.78)) < 1e-12)
+                            precondition(abs(meter.time - Double(46000-sec)/604800) < 1e-12)
+                        }
+                        let label = model.menuAccessibility(.standard,resetWhenEmpty:reset)
+                        precondition(label.contains("本周时间剩余") == show)
+                        precondition(!label.contains("五小时"))
+                        for mode in MenuDisplay.allCases where mode != .standard {
+                            precondition(model.menuMeter(mode, resetWhenEmpty:reset) == nil)
+                        }
+                    }
                     let budget = model.menuBudget(.budget,reserve:5)
                     let both = MenuDisplay.both.text(week:model.visibleWeek,short:model.shortPace,stale:model.stale)
                     let voice = model.menuAccessibility(.both)
@@ -73,14 +88,14 @@ for (one, first) in options {
         }
     }
 }
-print(n,"combinations: window order, named limits, expiration, failure, wake, voice and budget passed.")
+print(n,"combinations: window order, named limits, expiration, failure, wake, voice, budget and meter eligibility passed.")
 """
 def main():
     with tempfile.TemporaryDirectory() as temp:
         wd=Path(temp)
         def read(f):
             return (ROOT / f"{f}.swift").read_text()
-        for f,marker in [("Shared",""),("Quota","struct QuotaError:"),("MenuDisplay","struct MenuReadout:"),
+        for f,marker in [("Shared",""),("WeekMeter",""),("Quota","struct QuotaError:"),("MenuDisplay","struct MenuReadout:"),
                          ("WeeklyBudget","struct ReserveTiming")]:
             text=read(f)
             (wd/(f+".swift")).write_text(text[:text.index(marker)] if marker else text)

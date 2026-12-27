@@ -35,7 +35,7 @@ compile() {
     mkdir -p "$out"
     local -a flags=()
     if [[ "$standalone" == true ]]; then flags=(-D LOCAL_BUILD); fi
-    xcrun swiftc -O -target "$triple" "${flags[@]}" -parse-as-library App.swift Panel.swift MenuDisplay.swift ProtectionPanel.swift QuotaAlerts.swift QuotaAlertPanel.swift \
+    xcrun swiftc -O -target "$triple" "${flags[@]}" -parse-as-library App.swift Panel.swift MenuDisplay.swift WeekMeter.swift ProtectionPanel.swift QuotaAlerts.swift QuotaAlertPanel.swift \
         Protection.swift ServiceCommand.swift RefreshPolicy.swift Quota.swift QuotaReport.swift Shared.swift QuotaSummary.swift Ticker.swift History.swift WeekInspector.swift WeekRange.swift WeekRangePanel.swift ReadingCSV.swift WeeklyBudget.swift LiveFee.swift ImpactAmount.swift \
         APICreditLedger.swift APICreditSync.swift APICreditPanel.swift TokenHistory.swift TokenHistoryPanel.swift TokenConsumptionCurve.swift \
         -o "$out/QuotaClock"
