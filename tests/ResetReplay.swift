@@ -142,6 +142,26 @@ enum ResetReplay {
         await store.load(scope,read:get)
         guard case .loaded(let rows, _) = store.phase else { fatalError("Details") }
         check(rows.count == 1)
+        // The open popover must discard its rows at the first expiry. Cancelling
+        // a long wait must not clear the next view or start another request.
+        let pending = Task { await store.discardAtExpiry() }
+        await Task.yield()
+        pending.cancel()
+        await pending.value
+        guard case .loaded = store.phase else { fatalError("Cancelled deadline") }
+        let end = Int(Date().timeIntervalSince1970) + 3
+        let short = try inventory(3,[row("short",end,end-120)])
+        await store.load(scope) { _,_ in short }
+        if case let .loaded(items,_) = store.phase { check(items.count == 1) }
+        else { fatalError("Missing deadline") }
+        let limit = Task { await store.discardAtExpiry() }
+        for _ in 0..<160 {
+            if store.phase == .changed { break }
+            try await Task.sleep(for:.milliseconds(50))
+        }
+        check(store.phase == .changed && Date().timeIntervalSince1970 >= Double(end))
+        limit.cancel()
+        await limit.value
         let other = try inventory(3,[],account:"other")
         await store.load(scope) { _,_ in other }
         check(store.phase == .changed)

@@ -64,6 +64,22 @@ struct SavedResetButton: View {
     typealias Read = @Sendable (String?, ReadCancellation) throws -> ResetInventory
     @Published private(set) var phase = Phase.loading
 
+    // SwiftUI may coalesce or suspend timeline redraws. Keep the deadline
+    // in the popover task so expiry also clears the accessible rows.
+    func discardAtExpiry() async {
+        guard case let .loaded(dates, readAt) = phase else { return }
+        let deadline = min(dates.first?.expires ?? .distantFuture, readAt.addingTimeInterval(300))
+        while !Task.isCancelled {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                if phase == .loaded(dates, readAt) { phase = .changed }
+                return
+            }
+            do { try await Task.sleep(for:.seconds(remaining)) }
+            catch { return }
+        }
+    }
+
     func load(_ scope: ResetScope,
               read: @escaping Read = { try Reader.resetDetails(login:$0, cancellation:$1) }) async {
         guard scope.count > 0, !Task.isCancelled else { return }
@@ -95,7 +111,10 @@ private struct ResetInspector: View {
 
     var body: some View {
         ResetList(scope:scope, phase:lookup.phase, refresh:refresh, retry:{ attempt += 1 })
-            .task(id:attempt) { await lookup.load(scope) }
+            .task(id:attempt) {
+                await lookup.load(scope)
+                await lookup.discardAtExpiry()
+            }
     }
 }
 
@@ -132,16 +151,11 @@ struct ResetList: View {
                     Spacer()
                     Button("重试", action:retry)
                 }
-            case let .loaded(dates, readAt):
-                let deadline = min(dates.first?.expires ?? .distantFuture, readAt.addingTimeInterval(300))
-                TimelineView(.explicit([readAt, deadline])) { context in
-                    if max(context.date, Date()) >= deadline {
-                        changed
-                    } else if dates.isEmpty {
-                        Text("暂无时间明细").foregroundStyle(.secondary)
-                    } else {
-                        ResetDateTable(dates:dates, count:scope.count)
-                    }
+            case let .loaded(dates, _):
+                if dates.isEmpty {
+                    Text("暂无时间明细").foregroundStyle(.secondary)
+                } else {
+                    ResetDateTable(dates:dates, count:scope.count)
                 }
             }
         }.padding(16).frame(width:344, alignment:.leading)
